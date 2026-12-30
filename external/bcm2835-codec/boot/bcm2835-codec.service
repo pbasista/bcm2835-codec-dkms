@@ -1,0 +1,18 @@
+[Unit]
+Description=Load the external BCM2835 VideoCore codec on BCM2837
+ConditionArchitecture=arm64
+# Let multi-user.target start this without waiting for the decoder.
+DefaultDependencies=no
+Requires=sysinit.target
+After=sysinit.target basic.target systemd-modules-load.service
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/bcm2835-codec-dkms/load-codec
+RemainAfterExit=yes
+TimeoutStartSec=20s
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,68 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -eu
+export LC_ALL=C
+
+fail() { printf 'bcm2835-codec: %s\n' "$*" >&2; exit 1; }
+
+[ "$(uname -m)" = aarch64 ] || exit 0
+compatible=/sys/firmware/devicetree/base/compatible
+if [ ! -r "$compatible" ] || ! tr '\000' '\n' < "$compatible" | grep -Fxq brcm,bcm2837; then
+    exit 0
+fi
+release=$(uname -r)
+case "$release" in *-aarch64-ARCH) ;; *) exit 0 ;; esac
+
+# Arch Linux ARM's module trees need not have a pkgbase file. Check the
+# owner of an indexed stock module instead, without consulting the sync DB.
+stock=$(modinfo -k "$release" -F filename videodev 2>/dev/null) || exit 0
+stock=$(readlink -e -- "$stock") || exit 0
+[ "$(pacman -Qqo "$stock" 2>/dev/null)" = linux-aarch64 ] || exit 0
+expected=$(modinfo -F vermagic "$stock") || fail "Cannot read stock video module vermagic: $stock"
+case "$expected" in "$release "*) ;; *) fail "Stock video module does not match $release: $stock" ;; esac
+
+bus=/sys/bus/vchiq-bus/devices
+module=bcm2835-codec-external
+module_live() {
+    IFS= read -r state 2>/dev/null < /sys/module/bcm2835_codec_external/initstate &&
+        [ "$state" = live ]
+}
+
+check_conflicts() {
+    for conflict in "$bus/bcm2835-codec" "$bus/vcsm-cma" /sys/module/bcm2835_codec /sys/module/vc_sm_cma; do
+        if [ -e "$conflict" ] || [ -L "$conflict" ]; then
+            fail "Stock codec or shared-memory service is present: $conflict"
+        fi
+    done
+}
+
+supplier_ready() {
+    [ -d "$bus/bcm2835-audio" ] &&
+        [ "$(readlink -e "$bus/bcm2835-audio/../driver")" = /sys/bus/platform/drivers/bcm2835_vchiq ]
+}
+
+check_conflicts
+if module_live; then
+    exit 0
+fi
+
+missing="No indexed DKMS $module module for the running kernel $release; check dkms status and the matching kernel headers."
+ko=$(modinfo -k "$release" -F filename "$module" 2>/dev/null) || fail "$missing"
+ko=$(readlink -e -- "$ko") || fail "$missing"
+[ "${ko%/*}" = "/usr/lib/modules/$release/updates/dkms" ] && [ -f "$ko" ] || fail "$missing"
+vermagic=$(modinfo -F vermagic "$ko") || fail "Cannot read vermagic from $ko"
+[ "$vermagic" = "$expected" ] || fail "DKMS module $ko does not match the stock kernel ABI (vermagic: $vermagic)"
+
+# Wait only for the built-in VCHIQ supplier's audio child, not for the
+# audio driver or for the global udev queue to settle.
+remaining=10
+until supplier_ready; do
+    [ "$remaining" -gt 0 ] || fail 'Timed out waiting for stock bcm2835_vchiq and its bcm2835-audio child'
+    sleep 1
+    remaining=$((remaining - 1))
+done
+check_conflicts
+
+# The module rechecks the supplier and its children during probe.
+modprobe "$module" || fail "modprobe failed for $module; see the kernel journal"
+module_live || fail "$module did not become live"

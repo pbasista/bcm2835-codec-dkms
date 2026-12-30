@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: GPL-2.0-only
+pkgname=bcm2835-codec-dkms
+pkgver=1.0
+pkgrel=1
+pkgdesc='External BCM2835 VideoCore codec driver for stock Arch Linux ARM on BCM2837'
+arch=('aarch64')
+url='https://github.com/pbasista/bcm2835-codec-dkms'
+license=('GPL-2.0-only')
+depends=('binutils' 'dkms' 'kmod' 'linux-aarch64' 'linux-aarch64-headers')
+makedepends=('git')
+options=('!strip' '!debug' '!lto')
+
+# Build from the accompanying release checkout; all driver inputs are local.
+source=()
+_module=bcm2835-codec-external
+_dkms_source=$_module-$pkgver
+
+prepare() {
+  rm -rf -- "$srcdir/$_dkms_source"
+  sh "$startdir/stage.sh" "$srcdir/$_dkms_source"
+}
+
+build() {
+  local headers release stock vermagic
+  headers=$(readlink -e /usr/src/linux-aarch64) || return 1
+  release=$(<"$headers/include/config/kernel.release")
+  if [[ ! $release =~ ^[0-9][0-9A-Za-z._+-]*-aarch64-ARCH$ ||
+        $headers != "/usr/lib/modules/$release/build" ||
+        $(pacman -Qqo "$headers/.config") != linux-aarch64-headers ]]; then
+    printf '%s\n' 'Expected the packaged linux-aarch64-headers build tree.' >&2
+    return 1
+  fi
+  # Do not depend on uname: the host may still be running its previous kernel.
+  stock=$(modinfo -k "$release" -F filename videodev) || return 1
+  stock=$(readlink -e -- "$stock") || return 1
+  if [[ $(pacman -Qqo "$stock") != linux-aarch64 ]]; then
+    printf '%s\n' 'Expected the matching stock linux-aarch64 videodev module.' >&2
+    return 1
+  fi
+  vermagic=$(modinfo -F vermagic "$stock") || return 1
+  [[ $vermagic == "$release "* ]] || return 1
+
+  export KBUILD_BUILD_USER=builder KBUILD_BUILD_HOST=archlinuxarm KBUILD_BUILD_VERSION=1
+  KBUILD_BUILD_TIMESTAMP=$(LC_ALL=C date -u -d "@${SOURCE_DATE_EPOCH:-0}") || return 1
+  export KBUILD_BUILD_TIMESTAMP
+  cd "$srcdir/$_dkms_source"
+  rm -rf -- prebuilt
+  ./build-module.sh "$headers" "$release"
+  if [[ $(modinfo -F vermagic "./$_module.ko") != "$vermagic" ]]; then
+    printf '%s\n' 'Built module vermagic differs from the stock media module.' >&2
+    return 1
+  fi
+
+  mkdir prebuilt
+  ./kernel-abi.sh "$headers" > prebuilt/kernel-abi
+  printf '%s\n' "$vermagic" > prebuilt/vermagic
+  # Keep the payload out of Kbuild's object namespace. DKMS creates and signs
+  # its usual .ko in the build tree after the compatibility check.
+  strip -g "$_module.ko"
+  mv -- "$_module.ko" prebuilt/module
+  (cd prebuilt && sha256sum module > module.sha256)
+}
+
+package() {
+  local dest="$pkgdir/usr/src/$_dkms_source"
+  cd "$srcdir/$_dkms_source"
+  install -Dm644 Kbuild dkms.conf glue.c shared-memory.c bcm2835-codec-vchiq.h vc_sm_defs.h COPYING SOURCES -t "$dest"
+  install -Dm755 build-module.sh kernel-abi.sh -t "$dest"
+  install -Dm644 mmal/*.c mmal/*.h -t "$dest/mmal"
+  install -Dm644 codec/*.c -t "$dest/codec"
+  install -Dm644 prebuilt/{kernel-abi,vermagic,module,module.sha256} -t "$dest/prebuilt"
+  install -Dm755 "$startdir/boot/load-codec" "$pkgdir/usr/lib/$pkgname/load-codec"
+  install -Dm644 "$startdir/boot/bcm2835-codec.service" "$pkgdir/usr/lib/systemd/system/bcm2835-codec.service"
+}

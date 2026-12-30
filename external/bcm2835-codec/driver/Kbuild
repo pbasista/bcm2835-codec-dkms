@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
+obj-m := bcm2835-codec-external.o
+bcm2835-codec-external-y := glue.o shared-memory.o mmal/mmal-vchiq.o codec/bcm2835-v4l2-codec.o
+ccflags-y := -I$(src) -I$(src)/mmal

@@ -1,0 +1,16 @@
+The unmodified MMAL C and header inputs originate from Linux v7.3.1,
+commit 79a907609d53d5cd645b42c11550d295d43abf99:
+https://github.com/gregkh/linux/tree/79a907609d53d5cd645b42c11550d295d43abf99/drivers/platform/raspberrypi/vchiq-mmal
+Their original copyright and SPDX notices are retained.
+
+The transport, shared-memory protocol header and codec patches draw from
+Raspberry Pi Linux commit 1328f893025bb52125eb781b429c4e96fb8bc594:
+https://github.com/raspberrypi/linux/tree/1328f893025bb52125eb781b429c4e96fb8bc594
+Only the MMAL transport, vc_sm_defs.h and bcm2835-v4l2-codec.c changes
+from that port are carried here. The stock adapter, MMAL lifetime and
+codec teardown patches, external glue and shared-memory implementation
+adapt that code to the stock kernel as a standalone module.
+
+Staging namespaces the private MMAL symbols and removes the separate
+MMAL and codec module metadata for the combined external driver.
+COPYING supplies the license text for the GPL version 2 sources.

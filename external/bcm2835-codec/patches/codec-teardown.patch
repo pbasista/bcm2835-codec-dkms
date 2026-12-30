@@ -1,0 +1,704 @@
+Drain decoder firmware work before releasing V4L2 buffers and queues.
+
+--- a/codec/bcm2835-v4l2-codec.c
++++ b/codec/bcm2835-v4l2-codec.c
+@@ -29,6 +29,7 @@
+ #include <linux/sched.h>
+ #include <linux/slab.h>
+ #include <linux/syscalls.h>
++#include <linux/workqueue.h>
+ 
+ #include <media/v4l2-mem2mem.h>
+ #include <media/v4l2-device.h>
+@@ -96,9 +97,6 @@
+ 	"ril.image_encode",
+ };
+ 
+-/* Timeout for stop_streaming to allow all buffers to return */
+-#define COMPLETE_TIMEOUT (2 * HZ)
+-
+ #define MIN_W		32
+ #define MIN_H		32
+ #define MAX_W_CODEC	1920
+@@ -697,6 +695,7 @@
+ 	bool component_enabled;
+ 	struct mutex event_lock;
+ 	bool closing;
++	bool failed;
+ 	bool capture_format_pending;
+ 	struct mmal_video_format capture_event_format;
+ 	unsigned int capture_min_buffers;
+@@ -715,10 +714,8 @@
+ 	unsigned int	framerate_num;
+ 	unsigned int	framerate_denom;
+ 
+-	bool aborting;
+ 	int num_ip_buffers;
+ 	int num_op_buffers;
+-	struct completion frame_cmplt;
+ };
+ 
+ struct bcm2835_codec_driver {
+@@ -828,6 +825,14 @@
+ 	return NULL;
+ }
+ 
++static bool bcm2835_codec_stopping(struct bcm2835_codec_ctx *ctx)
++{
++	return READ_ONCE(ctx->closing) || READ_ONCE(ctx->failed);
++}
++
++static int bcm2835_codec_disable_port(struct bcm2835_codec_ctx *ctx,
++				      struct vchiq_mmal_port *port);
++
+ /*
+  * mem2mem callbacks
+  */
+@@ -839,20 +844,9 @@
+ {
+ 	struct bcm2835_codec_ctx *ctx = priv;
+ 
+-	if (!v4l2_m2m_num_src_bufs_ready(ctx->fh.m2m_ctx) &&
+-	    !v4l2_m2m_num_dst_bufs_ready(ctx->fh.m2m_ctx))
+-		return 0;
+-
+-	return 1;
+-}
+-
+-static void job_abort(void *priv)
+-{
+-	struct bcm2835_codec_ctx *ctx = priv;
+-
+-	v4l2_dbg(1, debug, &ctx->dev->v4l2_dev, "%s\n", __func__);
+-	/* Will cancel the transaction in the next interrupt handler */
+-	ctx->aborting = 1;
++	return !bcm2835_codec_stopping(ctx) &&
++	       (v4l2_m2m_num_src_bufs_ready(ctx->fh.m2m_ctx) ||
++		v4l2_m2m_num_dst_bufs_ready(ctx->fh.m2m_ctx));
+ }
+ 
+ static inline unsigned int get_sizeimage(int bpl, int width, int height,
+@@ -981,27 +975,21 @@
+ 		v4l2_dbg(1, debug, &ctx->dev->v4l2_dev, "%s: eos buffer returned.\n",
+ 			 __func__);
+ 		WRITE_ONCE(ctx->q_data[V4L2_M2M_SRC].eos_buffer_in_use, false);
+-		goto complete;
++		return;
+ 	}
+ 
+-	if (status) {
++	if (status || !READ_ONCE(port->enabled) || bcm2835_codec_stopping(ctx)) {
+ 		vb2_buffer_done(&buf->m2m.vb.vb2_buf, VB2_BUF_STATE_ERROR);
+-		goto complete;
++		return;
+ 	}
+ 
+ 	v4l2_dbg(3, debug, &ctx->dev->v4l2_dev, "%s: no error. Return buffer %p\n",
+ 		 __func__, &buf->m2m.vb.vb2_buf);
+-	vb2_buffer_done(&buf->m2m.vb.vb2_buf,
+-			READ_ONCE(port->enabled) ? VB2_BUF_STATE_DONE :
+-					VB2_BUF_STATE_QUEUED);
++	vb2_buffer_done(&buf->m2m.vb.vb2_buf, VB2_BUF_STATE_DONE);
+ 
+ 	ctx->num_ip_buffers++;
+ 	v4l2_dbg(2, debug, &ctx->dev->v4l2_dev, "%s: done %d input buffers\n",
+ 		 __func__, ctx->num_ip_buffers);
+-
+-complete:
+-	if (!READ_ONCE(port->enabled) && !atomic_read(&port->buffers_with_vpu))
+-		complete(&ctx->frame_cmplt);
+ }
+ 
+ static void queue_res_chg_event(struct bcm2835_codec_ctx *ctx)
+@@ -1173,7 +1161,8 @@
+ 		if (mmal_buf->cmd == MMAL_EVENT_FORMAT_CHANGED &&
+ 		    mmal_buf->length >= offsetof(struct mmal_msg_event_format_changed, extradata)) {
+ 			mutex_lock(&ctx->event_lock);
+-			if (!ctx->closing && READ_ONCE(ctx->component->input[0].enabled))
++			if (!bcm2835_codec_stopping(ctx) &&
++			    READ_ONCE(ctx->component->input[0].enabled))
+ 				handle_fmt_changed(ctx, mmal_buf);
+ 			mutex_unlock(&ctx->event_lock);
+ 		}
+@@ -1183,9 +1172,9 @@
+ 	buf = container_of(mmal_buf, struct m2m_mmal_buffer, mmal);
+ 	vb2 = &buf->m2m.vb;
+ 
+-	if (status) {
++	if (status || !READ_ONCE(port->enabled) || bcm2835_codec_stopping(ctx)) {
+ 		vb2_buffer_done(&vb2->vb2_buf, VB2_BUF_STATE_ERROR);
+-		goto complete;
++		return;
+ 	}
+ 
+ 	v4l2_dbg(3, debug, &ctx->dev->v4l2_dev, "%s: length %lu, flags %x, idx %u\n",
+@@ -1199,16 +1188,10 @@
+ 		if (!(mmal_buf->mmal_flags & MMAL_BUFFER_HEADER_FLAG_EOS)) {
+ 			int ret;
+ 
+-			if (!READ_ONCE(port->enabled)) {
+-				vb2_buffer_done(&vb2->vb2_buf, VB2_BUF_STATE_QUEUED);
+-			} else {
+-				ret = vchiq_mmal_resubmit_buffer(instance, port, mmal_buf);
+-				if (ret == -EPIPE)
+-					vb2_buffer_done(&vb2->vb2_buf, VB2_BUF_STATE_QUEUED);
+-				else if (ret)
+-					vb2_buffer_done(&vb2->vb2_buf, VB2_BUF_STATE_ERROR);
+-			}
+-			goto complete;
++			ret = vchiq_mmal_resubmit_buffer(instance, port, mmal_buf);
++			if (ret)
++				vb2_buffer_done(&vb2->vb2_buf, VB2_BUF_STATE_ERROR);
++			return;
+ 		}
+ 	}
+ 	if (mmal_buf->mmal_flags & MMAL_BUFFER_HEADER_FLAG_EOS) {
+@@ -1248,10 +1231,6 @@
+ 
+ 	v4l2_dbg(2, debug, &ctx->dev->v4l2_dev, "%s: done %d output buffers\n",
+ 		 __func__, ctx->num_op_buffers);
+-
+-complete:
+-	if (!READ_ONCE(port->enabled) && !atomic_read(&port->buffers_with_vpu))
+-		complete(&ctx->frame_cmplt);
+ }
+ 
+ /* vb2_to_mmal_buffer() - converts vb2 buffer header to MMAL
+@@ -1323,7 +1302,7 @@
+ 
+ 	v4l2_dbg(3, debug, &ctx->dev->v4l2_dev, "%s: off we go\n", __func__);
+ 
+-	if (ctx->fh.m2m_ctx->out_q_ctx.q.streaming) {
++	if (!bcm2835_codec_stopping(ctx) && ctx->fh.m2m_ctx->out_q_ctx.q.streaming) {
+ 		src_buf = v4l2_m2m_buf_remove(&ctx->fh.m2m_ctx->out_q_ctx);
+ 		if (src_buf) {
+ 			m2m = container_of(src_buf, struct v4l2_m2m_buffer, vb);
+@@ -1331,9 +1310,9 @@
+ 						   m2m);
+ 			vb2_to_mmal_buffer(src_m2m_buf, src_buf);
+ 
+-			ret = vchiq_mmal_submit_buffer(dev->instance,
+-						       &ctx->component->input[0],
+-						       &src_m2m_buf->mmal);
++			ret = vchiq_mmal_resubmit_buffer(dev->instance,
++							 &ctx->component->input[0],
++							 &src_m2m_buf->mmal);
+ 			v4l2_dbg(3, debug, &ctx->dev->v4l2_dev,
+ 				 "%s: Submitted ip buffer len %lu, pts %llu, flags %04x\n",
+ 				 __func__, src_m2m_buf->mmal.length,
+@@ -1348,7 +1327,7 @@
+ 		}
+ 	}
+ 
+-	if (ctx->fh.m2m_ctx->cap_q_ctx.q.streaming) {
++	if (!bcm2835_codec_stopping(ctx) && ctx->fh.m2m_ctx->cap_q_ctx.q.streaming) {
+ 		dst_buf = v4l2_m2m_buf_remove(&ctx->fh.m2m_ctx->cap_q_ctx);
+ 		if (dst_buf) {
+ 			m2m = container_of(dst_buf, struct v4l2_m2m_buffer, vb);
+@@ -1358,9 +1337,9 @@
+ 
+ 			v4l2_dbg(3, debug, &ctx->dev->v4l2_dev,
+ 				 "%s: Submitted op buffer\n", __func__);
+-			ret = vchiq_mmal_submit_buffer(dev->instance,
+-						       &ctx->component->output[0],
+-						       &dst_m2m_buf->mmal);
++			ret = vchiq_mmal_resubmit_buffer(dev->instance,
++							 &ctx->component->output[0],
++							 &dst_m2m_buf->mmal);
+ 			if (ret) {
+ 				v4l2_err(&ctx->dev->v4l2_dev,
+ 					 "%s: Failed submitting op buffer: %d\n",
+@@ -1698,10 +1677,9 @@
+ 		 */
+ 		num_buffers = port->current_buffer.num;
+ 
+-		ret = vchiq_mmal_port_disable(ctx->dev->instance, port);
++		ret = bcm2835_codec_disable_port(ctx, port);
+ 		if (ret)
+-			v4l2_err(&ctx->dev->v4l2_dev, "%s: Error disabling port update buffer count, ret %d\n",
+-				 __func__, ret);
++			return ret;
+ 
+ 		port->current_buffer.num = num_buffers;
+ 
+@@ -2665,6 +2643,22 @@
+ 	return v4l2_m2m_ioctl_create_bufs(file, priv, create);
+ }
+ 
++static int bcm2835_codec_streamoff(struct file *file, void *priv,
++				   enum v4l2_buf_type type)
++{
++	struct bcm2835_codec_ctx *ctx = file2ctx(file);
++	int ret;
++
++	ret = v4l2_m2m_ioctl_streamoff(file, priv, type);
++	if (!ret && READ_ONCE(ctx->failed)) {
++		/* vb2 clears its queue error when cancelling the queue. */
++		vb2_queue_error(v4l2_m2m_get_vq(ctx->fh.m2m_ctx, type));
++		return -EIO;
++	}
++
++	return ret;
++}
++
+ static const struct v4l2_ioctl_ops bcm2835_codec_ioctl_ops = {
+ 	.vidioc_querycap	= vidioc_querycap,
+ 
+@@ -2687,7 +2681,7 @@
+ 	.vidioc_expbuf		= v4l2_m2m_ioctl_expbuf,
+ 
+ 	.vidioc_streamon	= v4l2_m2m_ioctl_streamon,
+-	.vidioc_streamoff	= v4l2_m2m_ioctl_streamoff,
++	.vidioc_streamoff	= bcm2835_codec_streamoff,
+ 
+ 	.vidioc_g_selection	= vidioc_g_selection,
+ 	.vidioc_s_selection	= vidioc_s_selection,
+@@ -2896,6 +2890,9 @@
+ 	struct vchiq_mmal_port *port;
+ 	unsigned int size;
+ 
++	if (READ_ONCE(ctx->failed))
++		return -EIO;
++
+ 	q_data = get_q_data(ctx, vq->type);
+ 	if (!q_data)
+ 		return -EINVAL;
+@@ -3029,26 +3026,52 @@
+ 	bcm2835_codec_mmal_buf_cleanup(&buf->mmal);
+ }
+ 
+-static void bcm2835_codec_flush_buffers(struct bcm2835_codec_ctx *ctx,
+-					struct vchiq_mmal_port *port)
++static void bcm2835_codec_fail(struct bcm2835_codec_ctx *ctx)
+ {
++	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
++
++	WRITE_ONCE(ctx->failed, true);
++	vb2_queue_error(&m2m->out_q_ctx.q);
++	vb2_queue_error(&m2m->cap_q_ctx.q);
++}
++
++static int bcm2835_codec_disable_port(struct bcm2835_codec_ctx *ctx,
++				      struct vchiq_mmal_port *port)
++{
++	struct vchiq_mmal_component *component = ctx->component;
++	struct bcm2835_codec_dev *dev = ctx->dev;
++	struct vchiq_mmal_port *other;
+ 	int ret;
+ 
+-	if (atomic_read(&port->buffers_with_vpu)) {
+-		v4l2_dbg(1, debug, &ctx->dev->v4l2_dev, "%s: Waiting for buffers to be returned - %d outstanding\n",
+-			 __func__, atomic_read(&port->buffers_with_vpu));
+-		ret = wait_for_completion_timeout(&ctx->frame_cmplt,
+-						  COMPLETE_TIMEOUT);
+-		if (ret <= 0) {
+-			v4l2_err(&ctx->dev->v4l2_dev, "%s: Timeout waiting for buffers to be returned - %d outstanding\n",
+-				 __func__,
+-				 atomic_read(&port->buffers_with_vpu));
+-		}
++	/*
++	 * MMAL retires its accepted buffers and joins their callbacks even on
++	 * failure. Unreturned DMA mappings remain pinned by the transport.
++	 */
++	ret = vchiq_mmal_port_disable(dev->instance, port);
++	if (!ret)
++		return 0;
++
++	v4l2_err(&dev->v4l2_dev, "Failed draining MMAL port %u: %d\n",
++		 port->type, ret);
++	bcm2835_codec_fail(ctx);
++
++	/* Don't leave the other queue running on a failed component. */
++	other = port == &component->input[0] ? &component->output[0] :
++		&component->input[0];
++	if (READ_ONCE(other->enabled)) {
++		int err = vchiq_mmal_port_disable(dev->instance, other);
++
++		if (err)
++			v4l2_err(&dev->v4l2_dev, "Failed draining peer MMAL port %u: %d\n",
++				 other->type, err);
+ 	}
++
++	return ret;
+ }
+ 
+ static void bcm2835_codec_return_ready_buffers(struct bcm2835_codec_ctx *ctx,
+-					      enum v4l2_buf_type type)
++					      enum v4l2_buf_type type,
++					      enum vb2_buffer_state state)
+ {
+ 	struct vb2_v4l2_buffer *buffer;
+ 
+@@ -3059,7 +3082,7 @@
+ 			buffer = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
+ 		if (!buffer)
+ 			break;
+-		v4l2_m2m_buf_done(buffer, VB2_BUF_STATE_QUEUED);
++		v4l2_m2m_buf_done(buffer, state);
+ 	}
+ }
+ 
+@@ -3071,7 +3094,7 @@
+ 	struct bcm2835_codec_q_data *q_data = get_q_data(ctx, q->type);
+ 	struct vchiq_mmal_port *port = get_port_data(ctx, q->type);
+ 	bool output = V4L2_TYPE_IS_OUTPUT(q->type);
+-	bool restore_events = !output && port->enabled;
++	bool restore_events;
+ 	bool enabled_component_here = false;
+ 	bool enabled_events_here = false;
+ 	int ret;
+@@ -3080,6 +3103,12 @@
+ 		 __func__, q->type, count);
+ 	q_data->sequence = 0;
+ 
++	if (READ_ONCE(ctx->failed)) {
++		bcm2835_codec_return_ready_buffers(ctx, q->type, VB2_BUF_STATE_QUEUED);
++		return -EIO;
++	}
++	restore_events = !output && port->enabled;
++
+ 	if (!ctx->component_enabled) {
+ 		ret = vchiq_mmal_component_enable(dev->instance,
+ 						  ctx->component);
+@@ -3092,8 +3121,6 @@
+ 	if (port->enabled) {
+ 		unsigned int num_buffers;
+ 
+-		reinit_completion(&ctx->frame_cmplt);
+-
+ 		/*
+ 		 * This should only ever happen with DECODE and the MMAL output
+ 		 * port that has been enabled for resolution changed events.
+@@ -3109,8 +3136,7 @@
+ 		 */
+ 		num_buffers = port->current_buffer.num;
+ 
+-		ret = vchiq_mmal_port_disable(dev->instance, port);
+-		bcm2835_codec_flush_buffers(ctx, port);
++		ret = bcm2835_codec_disable_port(ctx, port);
+ 		if (ret)
+ 			goto error;
+ 		port->current_buffer.num = num_buffers;
+@@ -3172,24 +3198,29 @@
+ 
+ error:
+ 	v4l2_err(&dev->v4l2_dev, "Failed starting queue %u: %d\n", q->type, ret);
+-	bcm2835_codec_return_ready_buffers(ctx, q->type);
+-	reinit_completion(&ctx->frame_cmplt);
+-	vchiq_mmal_port_disable(dev->instance, port);
+-	bcm2835_codec_flush_buffers(ctx, port);
++	bcm2835_codec_return_ready_buffers(ctx, q->type, VB2_BUF_STATE_QUEUED);
++	if (!READ_ONCE(ctx->failed))
++		bcm2835_codec_disable_port(ctx, port);
+ 	if (output)
+ 		mmal_vchi_buffer_cleanup(&q_data->eos_buffer.mmal);
+-	if (enabled_events_here)
+-		vchiq_mmal_port_disable(dev->instance, &ctx->component->output[0]);
+-	if (restore_events && ctx->component->input[0].enabled)
+-		vchiq_mmal_port_enable(dev->instance, port, op_buffer_cb);
+-	if (enabled_component_here) {
+-		vchiq_mmal_component_disable(dev->instance, ctx->component);
+-		ctx->component_enabled = false;
++	if (enabled_events_here && !READ_ONCE(ctx->failed))
++		bcm2835_codec_disable_port(ctx, &ctx->component->output[0]);
++	if (!READ_ONCE(ctx->failed) && restore_events && ctx->component->input[0].enabled &&
++	    vchiq_mmal_port_enable(dev->instance, port, op_buffer_cb)) {
++		bcm2835_codec_fail(ctx);
++		bcm2835_codec_disable_port(ctx, &ctx->component->input[0]);
++		bcm2835_codec_disable_port(ctx, port);
++	}
++	if (enabled_component_here && !READ_ONCE(ctx->failed)) {
++		if (vchiq_mmal_component_disable(dev->instance, ctx->component))
++			bcm2835_codec_fail(ctx);
++		else
++			ctx->component_enabled = false;
+ 	}
+ 	return ret;
+ }
+ 
+-static void bcm2835_codec_stop_streaming(struct vb2_queue *q)
++static void bcm2835_codec_stop_queue(struct vb2_queue *q)
+ {
+ 	struct bcm2835_codec_ctx *ctx = vb2_get_drv_priv(q);
+ 	struct bcm2835_codec_dev *dev = ctx->dev;
+@@ -3200,20 +3231,11 @@
+ 	v4l2_dbg(1, debug, &ctx->dev->v4l2_dev, "%s: type: %d - return buffers\n",
+ 		 __func__, q->type);
+ 
+-	reinit_completion(&ctx->frame_cmplt);
+-
+-	bcm2835_codec_return_ready_buffers(ctx, q->type);
+-
+-	/* Disable MMAL port - this will flush buffers back */
+-	ret = vchiq_mmal_port_disable(dev->instance, port);
+-	if (ret)
+-		v4l2_err(&ctx->dev->v4l2_dev, "%s: Failed disabling %s port, ret %d\n",
+-			 __func__, V4L2_TYPE_IS_OUTPUT(q->type) ? "i/p" : "o/p",
+-			 ret);
++	bcm2835_codec_return_ready_buffers(ctx, q->type, VB2_BUF_STATE_ERROR);
++	if (bcm2835_codec_disable_port(ctx, port))
++		goto cleanup;
+ 
+-	bcm2835_codec_flush_buffers(ctx, port);
+-
+-	if (dev->role == DECODE &&
++	if (dev->role == DECODE && !bcm2835_codec_stopping(ctx) &&
+ 	    q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
+ 	    ctx->component->input[0].enabled) {
+ 		/*
+@@ -3223,9 +3245,11 @@
+ 		ret = vchiq_mmal_port_enable(dev->instance,
+ 					     &ctx->component->output[0],
+ 					     op_buffer_cb);
+-		if (ret)
+-			v4l2_err(&ctx->dev->v4l2_dev, "%s: Failed enabling o/p port, ret %d\n",
+-				 __func__, ret);
++		if (ret) {
++			bcm2835_codec_fail(ctx);
++			bcm2835_codec_disable_port(ctx, &ctx->component->input[0]);
++			bcm2835_codec_disable_port(ctx, port);
++		}
+ 	}
+ 
+ 	/*
+@@ -3235,25 +3259,24 @@
+ 	if (dev->role == DECODE && V4L2_TYPE_IS_OUTPUT(q->type) &&
+ 	    !v4l2_m2m_get_vq(ctx->fh.m2m_ctx, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)->streaming &&
+ 	    ctx->component->output[0].enabled) {
+-		reinit_completion(&ctx->frame_cmplt);
+-		ret = vchiq_mmal_port_disable(dev->instance, &ctx->component->output[0]);
+-		if (ret)
+-			v4l2_err(&dev->v4l2_dev, "Failed disabling event port: %d\n", ret);
+-		bcm2835_codec_flush_buffers(ctx, &ctx->component->output[0]);
++		if (bcm2835_codec_disable_port(ctx, &ctx->component->output[0]))
++			goto cleanup;
+ 	}
+ 
+ 	/* If both ports disabled, then disable the component */
+-	if (ctx->component_enabled &&
++	if (ctx->component_enabled && !bcm2835_codec_stopping(ctx) &&
+ 	    !ctx->component->input[0].enabled &&
+ 	    !ctx->component->output[0].enabled) {
+-		ret = vchiq_mmal_component_disable(dev->instance,
+-						   ctx->component);
+-		if (ret)
+-			v4l2_err(&ctx->dev->v4l2_dev, "%s: Failed enabling component, ret %d\n",
+-				 __func__, ret);
+-		ctx->component_enabled = false;
++		ret = vchiq_mmal_component_disable(dev->instance, ctx->component);
++		if (ret) {
++			v4l2_err(&dev->v4l2_dev, "Failed disabling MMAL component: %d\n", ret);
++			bcm2835_codec_fail(ctx);
++		} else {
++			ctx->component_enabled = false;
++		}
+ 	}
+ 
++cleanup:
+ 	if (V4L2_TYPE_IS_OUTPUT(q->type)) {
+ 		mmal_vchi_buffer_cleanup(&q_data->eos_buffer.mmal);
+ 		mutex_lock(&ctx->event_lock);
+@@ -3264,6 +3287,42 @@
+ 	v4l2_dbg(1, debug, &ctx->dev->v4l2_dev, "%s: done\n", __func__);
+ }
+ 
++struct bcm2835_codec_stop_work {
++	struct work_struct work;
++	struct vb2_queue *queue;
++};
++
++static void bcm2835_codec_stop_work(struct work_struct *work)
++{
++	struct bcm2835_codec_stop_work *job = container_of(work, typeof(*job), work);
++
++	bcm2835_codec_stop_queue(job->queue);
++}
++
++static void bcm2835_codec_run_work(struct work_struct *work, work_func_t fn)
++{
++	INIT_WORK_ONSTACK(work, fn);
++	schedule_work(work);
++	flush_work(work);
++	destroy_work_on_stack(work);
++}
++
++static void bcm2835_codec_stop_streaming(struct vb2_queue *q)
++{
++	struct bcm2835_codec_ctx *ctx = vb2_get_drv_priv(q);
++	struct bcm2835_codec_stop_work job = { .queue = q };
++
++	/*
++	 * vb2 has already excluded competing ioctls and m2m submission.
++	 * Finish mandatory firmware work even if STREAMOFF is interrupted.
++	 * Close and unbind already run in a signal-free worker.
++	 */
++	if (READ_ONCE(ctx->closing))
++		bcm2835_codec_stop_queue(q);
++	else
++		bcm2835_codec_run_work(&job.work, bcm2835_codec_stop_work);
++}
++
+ static const struct vb2_ops bcm2835_codec_qops = {
+ 	.queue_setup	 = bcm2835_codec_queue_setup,
+ 	.buf_init	 = bcm2835_codec_buf_init,
+@@ -3425,7 +3484,6 @@
+ 	}
+ 
+ 	mutex_init(&ctx->event_lock);
+-	init_completion(&ctx->frame_cmplt);
+ 
+ 	ctx->q_data[V4L2_M2M_SRC].fmt = get_default_format(dev, false);
+ 	ctx->q_data[V4L2_M2M_DST].fmt = get_default_format(dev, true);
+@@ -3644,25 +3702,49 @@
+ 	return rc;
+ }
+ 
+-static void bcm2835_codec_stop_events(struct bcm2835_codec_ctx *ctx)
++static void bcm2835_codec_quiesce(struct bcm2835_codec_ctx *ctx)
+ {
++	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
++
++	/* Stop producing new events or recycling buffers before draining. */
+ 	mutex_lock(&ctx->event_lock);
+-	ctx->closing = true;
++	WRITE_ONCE(ctx->closing, true);
+ 	mutex_unlock(&ctx->event_lock);
++
++	/*
++	 * Cancel m2m submission before either port is torn down. Stop input
++	 * first to match the decoder's event-port lifetime.
++	 */
++	v4l2_m2m_streamoff(NULL, m2m, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
++	v4l2_m2m_streamoff(NULL, m2m, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
++
++	if (ctx->component) {
++		int ret = vchiq_mmal_component_finalise(ctx->dev->instance, ctx->component);
++
++		if (ret)
++			v4l2_err(&ctx->dev->v4l2_dev, "Failed destroying MMAL component: %d\n", ret);
++		ctx->component = NULL;
++	}
+ }
+ 
+-static int bcm2835_codec_release(struct file *file)
++struct bcm2835_codec_release_work {
++	struct work_struct work;
++	struct file *file;
++};
++
++static void bcm2835_codec_release_work(struct work_struct *work)
+ {
++	struct bcm2835_codec_release_work *job = container_of(work, typeof(*job), work);
++	struct file *file = job->file;
+ 	struct bcm2835_codec_dev *dev = video_drvdata(file);
+ 	struct bcm2835_codec_ctx *ctx = file2ctx(file);
+ 
+ 	down_read(&dev->io_gate);
+ 	mutex_lock(&dev->dev_mutex);
+ 	list_del(&ctx->list);
+-	bcm2835_codec_stop_events(ctx);
++	if (!READ_ONCE(ctx->closing))
++		bcm2835_codec_quiesce(ctx);
+ 	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
+-	if (ctx->component)
+-		vchiq_mmal_component_finalise(dev->instance, ctx->component);
+ 	mutex_unlock(&dev->dev_mutex);
+ 	up_read(&dev->io_gate);
+ 
+@@ -3671,6 +3753,14 @@
+ 	v4l2_ctrl_handler_free(&ctx->hdl);
+ 	kfree(ctx);
+ 	atomic_dec(&dev->num_inst);
++}
++
++static int bcm2835_codec_release(struct file *file)
++{
++	struct bcm2835_codec_release_work job = { .file = file };
++
++	/* VCHIQ admission may be interrupted by the exiting task's signal. */
++	bcm2835_codec_run_work(&job.work, bcm2835_codec_release_work);
+ 	return 0;
+ }
+ 
+@@ -3691,7 +3781,7 @@
+ 	__poll_t ret = EPOLLERR | EPOLLHUP;
+ 
+ 	down_read(&dev->io_gate);
+-	if (READ_ONCE(dev->driver->ready))
++	if (READ_ONCE(dev->driver->ready) && !READ_ONCE(file2ctx(file)->failed))
+ 		ret = v4l2_m2m_fop_poll(file, wait);
+ 	up_read(&dev->io_gate);
+ 	return ret;
+@@ -3704,7 +3794,7 @@
+ 
+ 	down_read(&dev->io_gate);
+ 	if (READ_ONCE(dev->driver->ready))
+-		ret = video_ioctl2(file, cmd, arg);
++		ret = READ_ONCE(file2ctx(file)->failed) ? -EIO : video_ioctl2(file, cmd, arg);
+ 	up_read(&dev->io_gate);
+ 	return ret;
+ }
+@@ -3716,7 +3806,7 @@
+ 
+ 	down_read(&dev->io_gate);
+ 	if (READ_ONCE(dev->driver->ready))
+-		ret = v4l2_m2m_fop_mmap(file, vma);
++		ret = READ_ONCE(file2ctx(file)->failed) ? -EIO : v4l2_m2m_fop_mmap(file, vma);
+ 	up_read(&dev->io_gate);
+ 	return ret;
+ }
+@@ -3742,7 +3832,6 @@
+ static const struct v4l2_m2m_ops m2m_ops = {
+ 	.device_run	= device_run,
+ 	.job_ready	= job_ready,
+-	.job_abort	= job_abort,
+ };
+ 
+ /* Size of the array to provide to the VPU when asking for the list of supported
+@@ -3968,20 +4057,13 @@
+ 	return ret;
+ }
+ 
+-static void bcm2835_codec_quiesce(struct bcm2835_codec_ctx *ctx)
++static void bcm2835_codec_release_imports(struct bcm2835_codec_ctx *ctx)
+ {
+ 	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
+ 	struct vb2_queue *queues[] = { &m2m->out_q_ctx.q, &m2m->cap_q_ctx.q };
+ 	unsigned int i, j;
+ 
+-	bcm2835_codec_stop_events(ctx);
+-	for (i = 0; i < ARRAY_SIZE(queues); i++)
+-		v4l2_m2m_streamoff(NULL, m2m, queues[i]->type);
+-
+-	/*
+-	 * Keep vb2 queue and waitqueue storage until file release. Stop all use
+-	 * of firmware and DMA-BUF imports now, before the supplier can unbind.
+-	 */
++	/* Keep vb2 queues and their waitqueues until the files are released. */
+ 	for (i = 0; i < ARRAY_SIZE(queues); i++)
+ 		for (j = 0; j < queues[i]->max_num_buffers; j++) {
+ 			struct vb2_buffer *vb = vb2_get_buffer(queues[i], j);
+@@ -3989,11 +4071,6 @@
+ 			if (vb)
+ 				bcm2835_codec_buffer_cleanup(vb);
+ 		}
+-
+-	if (ctx->component) {
+-		vchiq_mmal_component_finalise(ctx->dev->instance, ctx->component);
+-		ctx->component = NULL;
+-	}
+ }
+ 
+ void rb_codec_remove(struct device *device)
+@@ -4013,8 +4090,10 @@
+ 	/* A blocked DQBUF wakes on queue_error before we exclude file ops. */
+ 	down_write(&dev->io_gate);
+ 	mutex_lock(&dev->dev_mutex);
+-	list_for_each_entry(ctx, &dev->contexts, list)
++	list_for_each_entry(ctx, &dev->contexts, list) {
+ 		bcm2835_codec_quiesce(ctx);
++		bcm2835_codec_release_imports(ctx);
++	}
+ 	mutex_unlock(&dev->dev_mutex);
+ 	vchiq_mmal_finalise(dev->instance);
+ 	up_write(&dev->io_gate);

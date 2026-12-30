@@ -1,0 +1,1648 @@
+Subject: [PATCH 3/5] platform: raspberrypi: support MMAL codec buffers and events
+
+Carry the firmware ABI, shared-memory handles and inline format-change events. Dispatch callbacks off the VCHIQ receive thread, arbitrate buffer recycle against stream disable, and retire contexts before releasing them.
+
+Base: gregkh/linux v7.3.1 (79a907609d53d5cd645b42c11550d295d43abf99)
+Source: raspberrypi/linux (1328f893025bb52125eb781b429c4e96fb8bc594)
+
+--- a/drivers/platform/raspberrypi/vchiq-mmal/mmal-common.h
++++ b/drivers/platform/raspberrypi/vchiq-mmal/mmal-common.h
+@@ -50,6 +50,11 @@
+ 
+ 	struct mmal_msg_context *msg_context;
+ 
++	struct dma_buf *dma_buf;/* Exported dmabuf fd from videobuf2 */
++	void *vcsm_handle;	/* VCSM handle having imported the dmabuf */
++	u32 vc_handle;		/* VC handle to that dmabuf */
++
++	u32 cmd;		/* MMAL command. 0=data. */
+ 	unsigned long length;
+ 	u32 mmal_flags;
+ 	s64 dts;
+--- a/drivers/platform/raspberrypi/vchiq-mmal/mmal-encodings.h
++++ b/drivers/platform/raspberrypi/vchiq-mmal/mmal-encodings.h
+@@ -69,10 +69,82 @@
+  */
+ #define MMAL_ENCODING_OPAQUE           MMAL_FOURCC('O', 'P', 'Q', 'V')
+ 
++/**
++ * Bayer formats
++ * FourCC values copied from V4L2 where defined.
++ */
++/* 8 bit per pixel Bayer formats. */
++#define MMAL_ENCODING_BAYER_SBGGR8     MMAL_FOURCC('B', 'A', '8', '1')
++#define MMAL_ENCODING_BAYER_SGBRG8     MMAL_FOURCC('G', 'B', 'R', 'G')
++#define MMAL_ENCODING_BAYER_SGRBG8     MMAL_FOURCC('G', 'R', 'B', 'G')
++#define MMAL_ENCODING_BAYER_SRGGB8     MMAL_FOURCC('R', 'G', 'G', 'B')
++
++/* 10 bit per pixel packed Bayer formats. */
++#define MMAL_ENCODING_BAYER_SBGGR10P   MMAL_FOURCC('p', 'B', 'A', 'A')
++#define MMAL_ENCODING_BAYER_SGRBG10P   MMAL_FOURCC('p', 'g', 'A', 'A')
++#define MMAL_ENCODING_BAYER_SGBRG10P   MMAL_FOURCC('p', 'G', 'A', 'A')
++#define MMAL_ENCODING_BAYER_SRGGB10P   MMAL_FOURCC('p', 'R', 'A', 'A')
++
++/* 12 bit per pixel packed Bayer formats. */
++#define MMAL_ENCODING_BAYER_SBGGR12P   MMAL_FOURCC('p', 'B', '1', '2')
++#define MMAL_ENCODING_BAYER_SGRBG12P   MMAL_FOURCC('p', 'g', '1', '2')
++#define MMAL_ENCODING_BAYER_SGBRG12P   MMAL_FOURCC('p', 'G', '1', '2')
++#define MMAL_ENCODING_BAYER_SRGGB12P   MMAL_FOURCC('p', 'R', '1', '2')
++
++/* 14 bit per pixel packed Bayer formats. */
++#define MMAL_ENCODING_BAYER_SBGGR14P   MMAL_FOURCC('p', 'B', 'E', 'E')
++#define MMAL_ENCODING_BAYER_SGBRG14P   MMAL_FOURCC('p', 'G', 'E', 'E')
++#define MMAL_ENCODING_BAYER_SGRBG14P   MMAL_FOURCC('p', 'g', 'E', 'E')
++#define MMAL_ENCODING_BAYER_SRGGB14P   MMAL_FOURCC('p', 'R', 'E', 'E')
++
++/* 16 bit per pixel Bayer formats. */
++#define MMAL_ENCODING_BAYER_SBGGR16    MMAL_FOURCC('B', 'G', '1', '6')
++#define MMAL_ENCODING_BAYER_SGBRG16    MMAL_FOURCC('G', 'B', '1', '6')
++#define MMAL_ENCODING_BAYER_SGRBG16    MMAL_FOURCC('G', 'R', '1', '6')
++#define MMAL_ENCODING_BAYER_SRGGB16    MMAL_FOURCC('R', 'G', '1', '6')
++
++/* 10 bit per pixel unpacked (16bit) Bayer formats. */
++#define MMAL_ENCODING_BAYER_SBGGR10    MMAL_FOURCC('B', 'G', '1', '0')
++#define MMAL_ENCODING_BAYER_SGRBG10    MMAL_FOURCC('B', 'A', '1', '0')
++#define MMAL_ENCODING_BAYER_SGBRG10    MMAL_FOURCC('G', 'B', '1', '0')
++#define MMAL_ENCODING_BAYER_SRGGB10    MMAL_FOURCC('R', 'G', '1', '0')
++
++/* 12 bit per pixel unpacked (16bit) Bayer formats */
++#define MMAL_ENCODING_BAYER_SBGGR12    MMAL_FOURCC('B', 'G', '1', '2')
++#define MMAL_ENCODING_BAYER_SGRBG12    MMAL_FOURCC('B', 'A', '1', '2')
++#define MMAL_ENCODING_BAYER_SGBRG12    MMAL_FOURCC('G', 'B', '1', '2')
++#define MMAL_ENCODING_BAYER_SRGGB12    MMAL_FOURCC('R', 'G', '1', '2')
++
++/* 14 bit per pixel unpacked (16bit) Bayer formats */
++#define MMAL_ENCODING_BAYER_SBGGR14    MMAL_FOURCC('B', 'G', '1', '4')
++#define MMAL_ENCODING_BAYER_SGBRG14    MMAL_FOURCC('G', 'B', '1', '4')
++#define MMAL_ENCODING_BAYER_SGRBG14    MMAL_FOURCC('G', 'R', '1', '4')
++#define MMAL_ENCODING_BAYER_SRGGB14    MMAL_FOURCC('R', 'G', '1', '4')
++
++/* MIPI packed monochrome images */
++#define MMAL_ENCODING_GREY    MMAL_FOURCC('G', 'R', 'E', 'Y')
++#define MMAL_ENCODING_Y10P    MMAL_FOURCC('Y', '1', '0', 'P')
++#define MMAL_ENCODING_Y12P    MMAL_FOURCC('Y', '1', '2', 'P')
++#define MMAL_ENCODING_Y14P    MMAL_FOURCC('Y', '1', '4', 'P')
++#define MMAL_ENCODING_Y16     MMAL_FOURCC('Y', '1', '6', ' ')
++/* Unpacked monochrome formats (16bit per sample, but only N LSBs used) */
++#define MMAL_ENCODING_Y10     MMAL_FOURCC('Y', '1', '0', ' ')
++#define MMAL_ENCODING_Y12     MMAL_FOURCC('Y', '1', '2', ' ')
++#define MMAL_ENCODING_Y14     MMAL_FOURCC('Y', '1', '4', ' ')
++
++/* Unpacked monochrome formats (16bit per sample, but only N LSBs used) */
++#define MMAL_ENCODING_Y10     MMAL_FOURCC('Y', '1', '0', ' ')
++#define MMAL_ENCODING_Y12     MMAL_FOURCC('Y', '1', '2', ' ')
++#define MMAL_ENCODING_Y14     MMAL_FOURCC('Y', '1', '4', ' ')
++
+ /** An EGL image handle
+  */
+ #define MMAL_ENCODING_EGL_IMAGE        MMAL_FOURCC('E', 'G', 'L', 'I')
+ 
++/** ISP image statistics format
++ */
++#define MMAL_ENCODING_BRCM_STATS       MMAL_FOURCC('S', 'T', 'A', 'T')
++
+ /* }@ */
+ 
+ /** \name Pre-defined audio encodings */
+--- a/drivers/platform/raspberrypi/vchiq-mmal/mmal-msg-format.h
++++ b/drivers/platform/raspberrypi/vchiq-mmal/mmal-msg-format.h
+@@ -53,6 +53,16 @@
+ 	struct mmal_subpicture_format subpicture;
+ };
+ 
++/* The elementary stream will already be framed */
++#define MMAL_ES_FORMAT_FLAG_FRAMED				BIT(0)
++/*
++ * For column formats we ideally want to pass in the column stride. This hasn't
++ * been the past behaviour, so require a new flag to be set should
++ * es->video.width be the column stride (in lines) instead of an ignored width
++ * value.
++ */
++#define MMAL_ES_FORMAT_FLAG_COL_FMTS_WIDTH_IS_COL_STRIDE	BIT(1)
++
+ /* Definition of an elementary stream format (MMAL_ES_FORMAT_T) */
+ struct mmal_es_format_local {
+ 	u32 type;	/* enum mmal_es_type */
+--- a/drivers/platform/raspberrypi/vchiq-mmal/mmal-msg.h
++++ b/drivers/platform/raspberrypi/vchiq-mmal/mmal-msg.h
+@@ -253,6 +253,25 @@
+ /* Signals that a buffer failed to be transmitted */
+ #define MMAL_BUFFER_HEADER_FLAG_TRANSMISSION_FAILED    BIT(10)
+ 
++/* Video buffer header flags
++ * videobufferheaderflags
++ * The following flags describe properties of a video buffer header.
++ * As there is no collision with the MMAL_BUFFER_HEADER_FLAGS_ defines, these
++ * flags will also be present in the MMAL_BUFFER_HEADER_T flags field.
++ */
++#define MMAL_BUFFER_HEADER_FLAG_FORMAT_SPECIFIC_START_BIT 16
++#define MMAL_BUFFER_HEADER_FLAG_FORMAT_SPECIFIC_START \
++			(1 << MMAL_BUFFER_HEADER_FLAG_FORMAT_SPECIFIC_START_BIT)
++/* Signals an interlaced video frame */
++#define MMAL_BUFFER_HEADER_VIDEO_FLAG_INTERLACED \
++			(MMAL_BUFFER_HEADER_FLAG_FORMAT_SPECIFIC_START << 0)
++/*
++ * Signals that the top field of the current interlaced frame should be
++ * displayed first
++ */
++#define MMAL_BUFFER_HEADER_VIDEO_FLAG_TOP_FIELD_FIRST \
++			(MMAL_BUFFER_HEADER_FLAG_FORMAT_SPECIFIC_START << 1)
++
+ struct mmal_driver_buffer {
+ 	u32 magic;
+ 	u32 component_handle;
+@@ -346,6 +365,41 @@
+ /* event messages */
+ #define MMAL_WORKER_EVENT_SPACE 256
+ 
++/* Four CC's for events */
++#define MMAL_FOURCC(a, b, c, d) ((a) | (b << 8) | (c << 16) | (d << 24))
++
++#define MMAL_EVENT_ERROR		MMAL_FOURCC('E', 'R', 'R', 'O')
++#define MMAL_EVENT_EOS			MMAL_FOURCC('E', 'E', 'O', 'S')
++#define MMAL_EVENT_FORMAT_CHANGED	MMAL_FOURCC('E', 'F', 'C', 'H')
++#define MMAL_EVENT_PARAMETER_CHANGED	MMAL_FOURCC('E', 'P', 'C', 'H')
++
++/* Structs for each of the event message payloads */
++struct mmal_msg_event_eos {
++	u32 port_type;	/**< Type of port that received the end of stream */
++	u32 port_index;	/**< Index of port that received the end of stream */
++};
++
++/** Format changed event data. */
++struct mmal_msg_event_format_changed {
++	/* Minimum size of buffers the port requires */
++	u32 buffer_size_min;
++	/* Minimum number of buffers the port requires */
++	u32 buffer_num_min;
++	/* Size of buffers the port recommends for optimal performance.
++	 * A value of zero means no special recommendation.
++	 */
++	u32 buffer_size_recommended;
++	/* Number of buffers the port recommends for optimal
++	 * performance. A value of zero means no special recommendation.
++	 */
++	u32 buffer_num_recommended;
++
++	u32 es_ptr;
++	struct mmal_es_format format;
++	union mmal_es_specific_format es;
++	u8 extradata[MMAL_FORMAT_EXTRADATA_MAX_SIZE];
++};
++
+ struct mmal_msg_event_to_host {
+ 	u32 client_component;	/* component context */
+ 
+--- a/drivers/platform/raspberrypi/vchiq-mmal/mmal-parameters.h
++++ b/drivers/platform/raspberrypi/vchiq-mmal/mmal-parameters.h
+@@ -223,6 +223,66 @@
+ 	MMAL_PARAMETER_SHUTTER_SPEED,
+ 		/**< Takes a @ref MMAL_PARAMETER_AWB_GAINS_T */
+ 	MMAL_PARAMETER_CUSTOM_AWB_GAINS,
++		/**< Takes a @ref MMAL_PARAMETER_CAMERA_SETTINGS_T */
++	MMAL_PARAMETER_CAMERA_SETTINGS,
++		/**< Takes a @ref MMAL_PARAMETER_PRIVACY_INDICATOR_T */
++	MMAL_PARAMETER_PRIVACY_INDICATOR,
++		/**< Takes a @ref MMAL_PARAMETER_BOOLEAN_T */
++	MMAL_PARAMETER_VIDEO_DENOISE,
++		/**< Takes a @ref MMAL_PARAMETER_BOOLEAN_T */
++	MMAL_PARAMETER_STILLS_DENOISE,
++		/**< Takes a @ref MMAL_PARAMETER_CAMERA_ANNOTATE_T */
++	MMAL_PARAMETER_ANNOTATE,
++		/**< Takes a @ref MMAL_PARAMETER_STEREOSCOPIC_MODE_T */
++	MMAL_PARAMETER_STEREOSCOPIC_MODE,
++		/**< Takes a @ref MMAL_PARAMETER_CAMERA_INTERFACE_T */
++	MMAL_PARAMETER_CAMERA_INTERFACE,
++		/**< Takes a @ref MMAL_PARAMETER_CAMERA_CLOCKING_MODE_T */
++	MMAL_PARAMETER_CAMERA_CLOCKING_MODE,
++		/**< Takes a @ref MMAL_PARAMETER_CAMERA_RX_CONFIG_T */
++	MMAL_PARAMETER_CAMERA_RX_CONFIG,
++		/**< Takes a @ref MMAL_PARAMETER_CAMERA_RX_TIMING_T */
++	MMAL_PARAMETER_CAMERA_RX_TIMING,
++		/**< Takes a @ref MMAL_PARAMETER_UINT32_T */
++	MMAL_PARAMETER_DPF_CONFIG,
++
++	/* 0x50 */
++		/**< Takes a @ref MMAL_PARAMETER_UINT32_T */
++	MMAL_PARAMETER_JPEG_RESTART_INTERVAL,
++		/**< Takes a @ref MMAL_PARAMETER_UINT32_T */
++	MMAL_PARAMETER_CAMERA_ISP_BLOCK_OVERRIDE,
++		/**< Takes a @ref MMAL_PARAMETER_LENS_SHADING_T */
++	MMAL_PARAMETER_LENS_SHADING_OVERRIDE,
++		/**< Takes a @ref MMAL_PARAMETER_UINT32_T */
++	MMAL_PARAMETER_BLACK_LEVEL,
++		/**< Takes a @ref MMAL_PARAMETER_RESIZE_T */
++	MMAL_PARAMETER_RESIZE_PARAMS,
++		/**< Takes a @ref MMAL_PARAMETER_CROP_T */
++	MMAL_PARAMETER_CROP,
++		/**< Takes a @ref MMAL_PARAMETER_INT32_T */
++	MMAL_PARAMETER_OUTPUT_SHIFT,
++		/**< Takes a @ref MMAL_PARAMETER_INT32_T */
++	MMAL_PARAMETER_CCM_SHIFT,
++		/**< Takes a @ref MMAL_PARAMETER_CUSTOM_CCM_T */
++	MMAL_PARAMETER_CUSTOM_CCM,
++		/**< Takes a @ref MMAL_PARAMETER_RATIONAL_T */
++	MMAL_PARAMETER_ANALOG_GAIN,
++		/**< Takes a @ref MMAL_PARAMETER_RATIONAL_T */
++	MMAL_PARAMETER_DIGITAL_GAIN,
++		/**< Takes a @ref MMAL_PARAMETER_DENOISE_T */
++	MMAL_PARAMETER_DENOISE,
++		/**< Takes a @ref MMAL_PARAMETER_SHARPEN_T */
++	MMAL_PARAMETER_SHARPEN,
++		/**< Takes a @ref MMAL_PARAMETER_GEQ_T */
++	MMAL_PARAMETER_GEQ,
++		/**< Tales a @ref MMAP_PARAMETER_DPC_T */
++	MMAL_PARAMETER_DPC,
++		/**< Tales a @ref MMAP_PARAMETER_GAMMA_T */
++	MMAL_PARAMETER_GAMMA,
++		/**< Takes a @ref MMAL_PARAMETER_CDN_T */
++	MMAL_PARAMETER_CDN,
++		/**< Takes a @ref MMAL_PARAMETER_BOOLEAN_T */
++	MMAL_PARAMETER_JPEG_IJG_SCALING,
+ };
+ 
+ enum mmal_parameter_camera_config_timestamp_mode {
+@@ -310,6 +370,7 @@
+ 	MMAL_PARAM_AWBMODE_INCANDESCENT,
+ 	MMAL_PARAM_AWBMODE_FLASH,
+ 	MMAL_PARAM_AWBMODE_HORIZON,
++	MMAL_PARAM_AWBMODE_GREYWORLD,
+ };
+ 
+ enum mmal_parameter_imagefx {
+@@ -336,6 +397,9 @@
+ 	MMAL_PARAM_IMAGEFX_COLOURPOINT,
+ 	MMAL_PARAM_IMAGEFX_COLOURBALANCE,
+ 	MMAL_PARAM_IMAGEFX_CARTOON,
++	MMAL_PARAM_IMAGEFX_DEINTERLACE_DOUBLE,
++	MMAL_PARAM_IMAGEFX_DEINTERLACE_ADV,
++	MMAL_PARAM_IMAGEFX_DEINTERLACE_FAST,
+ };
+ 
+ enum MMAL_PARAM_FLICKERAVOID {
+@@ -577,7 +641,49 @@
+ 	MMAL_PARAMETER_VIDEO_ENCODE_H264_LOW_DELAY_HRD_FLAG,
+ 
+ 	/**< @ref MMAL_PARAMETER_BOOLEAN_T */
+-	MMAL_PARAMETER_VIDEO_ENCODE_INLINE_HEADER
++	MMAL_PARAMETER_VIDEO_ENCODE_INLINE_HEADER,
++
++	/**< Take a @ref MMAL_PARAMETER_BOOLEAN_T. */
++	MMAL_PARAMETER_VIDEO_ENCODE_SEI_ENABLE,
++
++	/**< Take a @ref MMAL_PARAMETER_BOOLEAN_T. */
++	MMAL_PARAMETER_VIDEO_ENCODE_INLINE_VECTORS,
++
++	/**< Take a @ref MMAL_PARAMETER_VIDEO_RENDER_STATS_T. */
++	MMAL_PARAMETER_VIDEO_RENDER_STATS,
++
++	/**< Take a @ref MMAL_PARAMETER_VIDEO_INTERLACE_TYPE_T. */
++	MMAL_PARAMETER_VIDEO_INTERLACE_TYPE,
++
++	/**< Takes a @ref MMAL_PARAMETER_BOOLEAN_T */
++	MMAL_PARAMETER_VIDEO_INTERPOLATE_TIMESTAMPS,
++
++	/**< Takes a @ref MMAL_PARAMETER_BOOLEAN_T */
++	MMAL_PARAMETER_VIDEO_ENCODE_SPS_TIMING,
++
++	/**< Takes a @ref MMAL_PARAMETER_UINT32_T */
++	MMAL_PARAMETER_VIDEO_MAX_NUM_CALLBACKS,
++
++	/**< Takes a @ref MMAL_PARAMETER_SOURCE_PATTERN_T */
++	MMAL_PARAMETER_VIDEO_SOURCE_PATTERN,
++
++	/**< Takes a @ref MMAL_PARAMETER_BOOLEAN_T */
++	MMAL_PARAMETER_VIDEO_ENCODE_SEPARATE_NAL_BUFS,
++
++	/**< Takes a @ref MMAL_PARAMETER_UINT32_T */
++	MMAL_PARAMETER_VIDEO_DROPPABLE_PFRAME_LENGTH,
++
++	/**< Take a @ref MMAL_PARAMETER_VIDEO_STALL_T */
++	MMAL_PARAMETER_VIDEO_STALL_THRESHOLD,
++
++	/**< Take a @ref MMAL_PARAMETER_BOOLEAN_T */
++	MMAL_PARAMETER_VIDEO_ENCODE_HEADERS_WITH_FRAME,
++
++	/**< Take a @ref MMAL_PARAMETER_BOOLEAN_T */
++	MMAL_PARAMETER_VIDEO_VALIDATE_TIMESTAMPS,
++
++	/**< Takes a @ref MMAL_PARAMETER_BOOLEAN_T */
++	MMAL_PARAMETER_VIDEO_STOP_ON_PAR_COLOUR_CHANGE,
+ };
+ 
+ /** Valid mirror modes */
+@@ -708,6 +814,43 @@
+ 	u32 alpha;
+ };
+ 
++enum mmal_interlace_type {
++	/* The data is not interlaced, it is progressive scan */
++	MMAL_INTERLACE_PROGRESSIVE,
++	/*
++	 * The data is interlaced, fields sent separately in temporal order, with
++	 * upper field first
++	 */
++	MMAL_INTERLACE_FIELD_SINGLE_UPPER_FIRST,
++	/*
++	 * The data is interlaced, fields sent separately in temporal order, with
++	 * lower field first
++	 */
++	MMAL_INTERLACE_FIELD_SINGLE_LOWER_FIRST,
++	/*
++	 * The data is interlaced, two fields sent together line interleaved,
++	 * with the upper field temporally earlier
++	 */
++	MMAL_INTERLACE_FIELDS_INTERLEAVED_UPPER_FIRST,
++	/*
++	 * The data is interlaced, two fields sent together line interleaved,
++	 * with the lower field temporally earlier
++	 */
++	MMAL_INTERLACE_FIELDS_INTERLEAVED_LOWER_FIRST,
++	/*
++	 * The stream may contain a mixture of progressive and interlaced
++	 * frames
++	 */
++	MMAL_INTERLACE_MIXED,
++
++	MMAL_INTERLACE_DUMMY = 0x7FFFFFFF
++};
++
++struct mmal_parameter_video_interlace_type {
++	enum mmal_interlace_type mode;	/* The interlace type of the content */
++	u32 bRepeatFirstField;		/* Whether to repeat the first field */
++};
++
+ #define MMAL_MAX_IMAGEFX_PARAMETERS 5
+ 
+ struct mmal_parameter_imagefx_parameters {
+@@ -749,4 +892,110 @@
+ 				flashes[MMAL_PARAMETER_CAMERA_INFO_MAX_FLASHES];
+ };
+ 
++struct mmal_parameter_ccm {
++	struct s32_fract ccm[3][3];
++	s32 offsets[3];
++};
++
++struct mmal_parameter_custom_ccm {
++	u32 enabled; /**< Enable the custom CCM. */
++	struct mmal_parameter_ccm ccm; /**< CCM to be used. */
++};
++
++struct mmal_parameter_lens_shading {
++	u32 enabled;
++	u32 grid_cell_size;
++	u32 grid_width;
++	u32 grid_stride;
++	u32 grid_height;
++	u32 mem_handle_table;
++	u32 ref_transform;
++};
++
++enum mmal_parameter_ls_gain_format_type {
++	MMAL_PARAMETER_LS_GAIN_FORMAT_TYPE_U0P8_1 = 0,
++	MMAL_PARAMETER_LS_GAIN_FORMAT_TYPE_U1P7_0 = 1,
++	MMAL_PARAMETER_LS_GAIN_FORMAT_TYPE_U1P7_1 = 2,
++	MMAL_PARAMETER_LS_GAIN_FORMAT_TYPE_U2P6_0 = 3,
++	MMAL_PARAMETER_LS_GAIN_FORMAT_TYPE_U2P6_1 = 4,
++	MMAL_PARAMETER_LS_GAIN_FORMAT_TYPE_U3P5_0 = 5,
++	MMAL_PARAMETER_LS_GAIN_FORMAT_TYPE_U3P5_1 = 6,
++	MMAL_PARAMETER_LS_GAIN_FORMAT_TYPE_U4P10  = 7,
++	MMAL_PARAMETER_LS_GAIN_FORMAT_TYPE_DUMMY  = 0x7FFFFFFF
++};
++
++struct mmal_parameter_lens_shading_v2 {
++	u32 enabled;
++	u32 grid_cell_size;
++	u32 grid_width;
++	u32 grid_stride;
++	u32 grid_height;
++	u32 mem_handle_table;
++	u32 ref_transform;
++	u32 corner_sampled;
++	enum mmal_parameter_ls_gain_format_type gain_format;
++};
++
++struct mmal_parameter_black_level {
++	u32 enabled;
++	u16 black_level_r;
++	u16 black_level_g;
++	u16 black_level_b;
++	u8 pad_[2]; /* Unused */
++};
++
++struct mmal_parameter_geq {
++	u32 enabled;
++	u32 offset;
++	struct s32_fract slope;
++};
++
++#define MMAL_NUM_GAMMA_PTS 33
++struct mmal_parameter_gamma {
++	u32 enabled;
++	u16 x[MMAL_NUM_GAMMA_PTS];
++	u16 y[MMAL_NUM_GAMMA_PTS];
++};
++
++enum mmal_parameter_cdn_mode {
++	MMAL_PARAM_CDN_FAST = 0,
++	MMAL_PARAM_CDN_HIGH_QUALITY = 1,
++	MMAL_PARAM_CDN_DUMMY  = 0x7FFFFFFF
++};
++
++struct mmal_parameter_colour_denoise {
++	u32 enabled;
++	enum mmal_parameter_cdn_mode mode;
++};
++
++struct mmal_parameter_denoise {
++	u32 enabled;
++	u32 constant;
++	struct s32_fract slope;
++	struct s32_fract strength;
++};
++
++struct mmal_parameter_sharpen {
++	u32 enabled;
++	struct s32_fract threshold;
++	struct s32_fract strength;
++	struct s32_fract limit;
++};
++
++enum mmal_dpc_mode {
++	MMAL_DPC_MODE_OFF = 0,
++	MMAL_DPC_MODE_NORMAL = 1,
++	MMAL_DPC_MODE_STRONG = 2,
++	MMAL_DPC_MODE_MAX = 0x7FFFFFFF,
++};
++
++struct mmal_parameter_dpc {
++	u32 enabled;
++	u32 strength;
++};
++
++struct mmal_parameter_crop {
++	struct vchiq_mmal_rect rect;
++};
++
+ #endif
+--- a/drivers/platform/raspberrypi/vchiq-mmal/mmal-vchiq.c
++++ b/drivers/platform/raspberrypi/vchiq-mmal/mmal-vchiq.c
+@@ -29,9 +29,22 @@
+ #include <linux/raspberrypi/vchiq_arm.h>
+ 
+ #include "mmal-common.h"
++#include "mmal-parameters.h"
+ #include "mmal-vchiq.h"
+ #include "mmal-msg.h"
+ 
++#include "../vc-sm-cma/vc_sm_knl.h"
++
++#define pr_dbg_lvl(__level, __debug, __fmt, __arg...)		\
++	do {							\
++		if (__debug >= (__level))			\
++			printk(KERN_DEBUG __fmt, ##__arg);	\
++	} while (0)
++
++static unsigned int debug;
++module_param(debug, uint, 0644);
++MODULE_PARM_DESC(debug, "activates debug info (0-3)");
++
+ /*
+  * maximum number of components supported.
+  * This matches the maximum permitted by default on the VPU
+@@ -117,6 +130,16 @@
+ 
+ struct vchiq_mmal_instance;
+ 
++struct mmal_event_context {
++	struct work_struct work;
++	struct vchiq_mmal_instance *instance;
++	struct vchiq_mmal_port *port;
++	bool pending;
++	struct mmal_buffer buffer;
++	u8 data[MMAL_WORKER_EVENT_SPACE] __aligned(8);
++};
++
++
+ /* normal message context */
+ struct mmal_msg_context {
+ 	struct vchiq_mmal_instance *instance;
+@@ -145,6 +168,8 @@
+ 			/* Presentation and Decode timestamps */
+ 			s64 pts;
+ 			s64 dts;
++			/* MMAL buffer command flag */
++			u32 cmd;
+ 
+ 			int status;	/* context status */
+ 
+@@ -176,6 +201,10 @@
+ 
+ 	struct vchiq_mmal_component component[VCHIQ_MMAL_MAX_COMPONENTS];
+ 
++	/* Callbacks may send synchronous messages; keep them off the RX thread. */
++	struct workqueue_struct *callback_wq;
++	struct mutex event_lock;
++
+ 	/* ordered workqueue to process all bulk operations */
+ 	struct workqueue_struct *bulk_wq;
+ 
+@@ -200,8 +229,8 @@
+ 	 * message is being replied to.
+ 	 */
+ 	mutex_lock(&instance->context_map_lock);
+-	handle = idr_alloc(&instance->context_map, msg_context,
+-			   0, 0, GFP_KERNEL);
++	handle = idr_alloc_cyclic(&instance->context_map, msg_context, 1, 0,
++				  GFP_KERNEL);
+ 	mutex_unlock(&instance->context_map_lock);
+ 
+ 	if (handle < 0) {
+@@ -221,29 +250,15 @@
+ 	return idr_find(&instance->context_map, handle);
+ }
+ 
+-static void
+-release_msg_context(struct mmal_msg_context *msg_context)
++static void remove_msg_context(struct mmal_msg_context *msg_context)
+ {
+ 	struct vchiq_mmal_instance *instance = msg_context->instance;
+ 
+ 	mutex_lock(&instance->context_map_lock);
+ 	idr_remove(&instance->context_map, msg_context->handle);
+ 	mutex_unlock(&instance->context_map_lock);
+-	kfree(msg_context);
+ }
+ 
+-/* deals with receipt of event to host message */
+-static void event_to_host_cb(struct vchiq_mmal_instance *instance,
+-			     struct mmal_msg *msg, u32 msg_len)
+-{
+-	pr_debug("unhandled event\n");
+-	pr_debug("component:%u port type:%d num:%d cmd:0x%x length:%d\n",
+-		 msg->u.event_to_host.client_component,
+-		 msg->u.event_to_host.port_type,
+-		 msg->u.event_to_host.port_num,
+-		 msg->u.event_to_host.cmd, msg->u.event_to_host.length);
+-}
+-
+ /* workqueue scheduled callback
+  *
+  * we do this because it is important we do not call any other vchiq
+@@ -265,6 +280,7 @@
+ 	buffer->mmal_flags = msg_context->u.bulk.mmal_flags;
+ 	buffer->dts = msg_context->u.bulk.dts;
+ 	buffer->pts = msg_context->u.bulk.pts;
++	buffer->cmd = msg_context->u.bulk.cmd;
+ 
+ 	atomic_dec(&msg_context->u.bulk.port->buffers_with_vpu);
+ 
+@@ -301,14 +317,16 @@
+ 				  * of 4 bytes
+ 				  */
+ 				(len + 3) & ~3,
+-				msg_context,
++				(void *)(unsigned long)msg_context->handle,
+ 				VCHIQ_BULK_MODE_CALLBACK);
+ 
+ 	vchiq_release_service(instance->vchiq_instance, instance->service_handle);
+ 
+-	if (ret != 0)
+-		pr_err("%s: ctx: %p, vchiq_bulk_receive failed %d\n",
+-		       __func__, msg_context, ret);
++	if (ret) {
++		pr_err("%s: vchiq_bulk_receive failed %d\n", __func__, ret);
++		msg_context->u.bulk.status = ret;
++		queue_work(instance->callback_wq, &msg_context->u.bulk.work);
++	}
+ }
+ 
+ /* enqueue a bulk receive for a given message context */
+@@ -349,6 +367,7 @@
+ 	msg_context->u.bulk.buffer_used = rd_len;
+ 	msg_context->u.bulk.dts = msg->u.buffer_from_host.buffer_header.dts;
+ 	msg_context->u.bulk.pts = msg->u.buffer_from_host.buffer_header.pts;
++	msg_context->u.bulk.cmd = msg->u.buffer_from_host.buffer_header.cmd;
+ 
+ 	queue_work(msg_context->instance->bulk_wq,
+ 		   &msg_context->u.bulk.buffer_to_host_work);
+@@ -383,7 +402,8 @@
+ 	if (!port->enabled)
+ 		return -EINVAL;
+ 
+-	pr_debug("instance:%u buffer:%p\n", instance->service_handle, buf);
++	pr_dbg_lvl(3, debug, "instance:%u buffer:%p\n",
++		   instance->service_handle, buf);
+ 
+ 	/* get context */
+ 	if (!buf->msg_context) {
+@@ -399,15 +419,12 @@
+ 	msg_context->u.bulk.buffer = buf;
+ 	msg_context->u.bulk.buffer_used = 0;
+ 
+-	/* initialise work structure ready to schedule callback */
+-	INIT_WORK(&msg_context->u.bulk.work, buffer_work_cb);
+-	INIT_WORK(&msg_context->u.bulk.buffer_to_host_work,
+-		  buffer_to_host_work_cb);
+-
++	msg_context->u.bulk.status = 0;
++	msg_context->u.bulk.cmd = 0;
+ 	atomic_inc(&port->buffers_with_vpu);
+ 
+ 	/* prep the buffer from host message */
+-	memset(&m, 0xbc, sizeof(m));	/* just to make debug clearer */
++	memset(&m, 0, sizeof(m));
+ 
+ 	m.h.type = MMAL_MSG_TYPE_BUFFER_FROM_HOST;
+ 	m.h.magic = MMAL_MAGIC;
+@@ -422,14 +439,28 @@
+ 
+ 	/* buffer header */
+ 	m.u.buffer_from_host.buffer_header.cmd = 0;
+-	m.u.buffer_from_host.buffer_header.data =
+-		(u32)(unsigned long)buf->buffer;
++	m.u.buffer_from_host.is_zero_copy = port->zero_copy;
++	if (port->zero_copy) {
++		m.u.buffer_from_host.buffer_header.data = buf->vc_handle;
++	} else {
++		m.u.buffer_from_host.buffer_header.data =
++			(u32)(unsigned long)buf->buffer;
++	}
++
+ 	m.u.buffer_from_host.buffer_header.alloc_size = buf->buffer_size;
+-	m.u.buffer_from_host.buffer_header.length = 0;	/* nothing used yet */
+-	m.u.buffer_from_host.buffer_header.offset = 0;	/* no offset */
+-	m.u.buffer_from_host.buffer_header.flags = 0;	/* no flags */
+-	m.u.buffer_from_host.buffer_header.pts = MMAL_TIME_UNKNOWN;
+-	m.u.buffer_from_host.buffer_header.dts = MMAL_TIME_UNKNOWN;
++	if (port->type == MMAL_PORT_TYPE_OUTPUT) {
++		m.u.buffer_from_host.buffer_header.length = 0;
++		m.u.buffer_from_host.buffer_header.offset = 0;
++		m.u.buffer_from_host.buffer_header.flags = 0;
++		m.u.buffer_from_host.buffer_header.pts = MMAL_TIME_UNKNOWN;
++		m.u.buffer_from_host.buffer_header.dts = MMAL_TIME_UNKNOWN;
++	} else {
++		m.u.buffer_from_host.buffer_header.length = buf->length;
++		m.u.buffer_from_host.buffer_header.offset = 0;
++		m.u.buffer_from_host.buffer_header.flags = buf->mmal_flags;
++		m.u.buffer_from_host.buffer_header.pts = buf->pts;
++		m.u.buffer_from_host.buffer_header.dts = buf->dts;
++	}
+ 
+ 	/* clear buffer type specific data */
+ 	memset(&m.u.buffer_from_host.buffer_header_type_specific, 0,
+@@ -451,6 +482,76 @@
+ 	return ret;
+ }
+ 
++static void event_work_cb(struct work_struct *work)
++{
++	struct mmal_event_context *event = container_of(work, struct mmal_event_context, work);
++	struct vchiq_mmal_instance *instance = event->instance;
++	vchiq_mmal_buffer_cb cb = READ_ONCE(event->port->buffer_cb);
++
++	if (cb)
++		cb(instance, event->port, 0, &event->buffer);
++
++	mutex_lock(&instance->event_lock);
++	event->pending = false;
++	mutex_unlock(&instance->event_lock);
++}
++
++static void event_to_host_cb(struct vchiq_mmal_instance *instance,
++			     const struct mmal_msg *msg, u32 msg_len)
++{
++	const struct mmal_msg_event_to_host *wire = &msg->u.event_to_host;
++	const size_t header_size = offsetof(struct mmal_msg, u.event_to_host.data);
++	struct vchiq_mmal_component *component;
++	struct vchiq_mmal_port *port = NULL;
++	struct mmal_event_context *event;
++
++	if (msg_len < header_size || msg->h.status ||
++	    wire->client_component >= VCHIQ_MMAL_MAX_COMPONENTS ||
++	    wire->length > sizeof(wire->data) || wire->length > msg_len - header_size)
++		return;
++
++	mutex_lock(&instance->event_lock);
++	component = &instance->component[wire->client_component];
++	if (!component->events_enabled)
++		goto unlock;
++
++	switch (wire->port_type) {
++	case MMAL_PORT_TYPE_CONTROL:
++		if (!wire->port_num)
++			port = &component->control;
++		break;
++	case MMAL_PORT_TYPE_INPUT:
++		if (wire->port_num < component->inputs)
++			port = &component->input[wire->port_num];
++		break;
++	case MMAL_PORT_TYPE_OUTPUT:
++		if (wire->port_num < component->outputs)
++			port = &component->output[wire->port_num];
++		break;
++	case MMAL_PORT_TYPE_CLOCK:
++		if (wire->port_num < component->clocks)
++			port = &component->clock[wire->port_num];
++		break;
++	}
++
++	if (!port || !READ_ONCE(port->buffer_cb))
++		goto unlock;
++
++	event = port->event_context;
++	if (event->pending) {
++		pr_warn_ratelimited("dropping pending MMAL event %08x\n", wire->cmd);
++		goto unlock;
++	}
++
++	event->pending = true;
++	event->buffer.length = wire->length;
++	event->buffer.cmd = wire->cmd;
++	memcpy(event->data, wire->data, wire->length);
++	queue_work(instance->callback_wq, &event->work);
++unlock:
++	mutex_unlock(&instance->event_lock);
++}
++
+ /* deals with receipt of buffer to host message */
+ static void buffer_to_host_cb(struct vchiq_mmal_instance *instance,
+ 			      struct mmal_msg *msg, u32 msg_len)
+@@ -458,23 +559,19 @@
+ 	struct mmal_msg_context *msg_context;
+ 	u32 handle;
+ 
+-	pr_debug("%s: instance:%p msg:%p msg_len:%d\n",
+-		 __func__, instance, msg, msg_len);
++	pr_dbg_lvl(3, debug, "%s: instance:%p msg:%p msg_len:%d\n",
++		   __func__, instance, msg, msg_len);
+ 
+-	if (msg->u.buffer_from_host.drvbuf.magic == MMAL_MAGIC) {
+-		handle = msg->u.buffer_from_host.drvbuf.client_context;
+-		msg_context = lookup_msg_context(instance, handle);
+-
+-		if (!msg_context) {
+-			pr_err("drvbuf.client_context(%u) is invalid\n",
+-			       handle);
+-			return;
+-		}
+-	} else {
+-		pr_err("MMAL_MSG_TYPE_BUFFER_TO_HOST with bad magic\n");
++	if (msg_len < offsetof(struct mmal_msg, u.buffer_from_host.short_data) ||
++	    msg->u.buffer_from_host.drvbuf.magic != MMAL_MAGIC)
+ 		return;
+-	}
+ 
++	handle = msg->u.buffer_from_host.drvbuf.client_context;
++	mutex_lock(&instance->context_map_lock);
++	msg_context = lookup_msg_context(instance, handle);
++	if (!msg_context)
++		goto unlock;
++
+ 	msg_context->u.bulk.mmal_flags =
+ 				msg->u.buffer_from_host.buffer_header.flags;
+ 
+@@ -484,6 +581,22 @@
+ 
+ 		msg_context->u.bulk.status = msg->h.status;
+ 
++	} else if (msg->u.buffer_from_host.is_zero_copy) {
++		/*
++		 * Zero copy buffer, so nothing to do.
++		 * Copy buffer info and make callback.
++		 */
++		msg_context->u.bulk.buffer_used =
++				msg->u.buffer_from_host.buffer_header.length;
++		msg_context->u.bulk.mmal_flags =
++				msg->u.buffer_from_host.buffer_header.flags;
++		msg_context->u.bulk.dts =
++				msg->u.buffer_from_host.buffer_header.dts;
++		msg_context->u.bulk.pts =
++				msg->u.buffer_from_host.buffer_header.pts;
++		msg_context->u.bulk.cmd =
++				msg->u.buffer_from_host.buffer_header.cmd;
++
+ 	} else if (msg->u.buffer_from_host.buffer_header.length == 0) {
+ 		/* empty buffer */
+ 		if (msg->u.buffer_from_host.buffer_header.flags &
+@@ -491,9 +604,7 @@
+ 			msg_context->u.bulk.status =
+ 			    bulk_receive(instance, msg, msg_context);
+ 			if (msg_context->u.bulk.status == 0)
+-				return;	/* successful bulk submission, bulk
+-					 * completion will trigger callback
+-					 */
++				goto unlock; /* Bulk completion triggers callback. */
+ 		} else {
+ 			/* do callback with empty buffer - not EOS though */
+ 			msg_context->u.bulk.status = 0;
+@@ -504,16 +615,15 @@
+ 		msg_context->u.bulk.status =
+ 		    bulk_receive(instance, msg, msg_context);
+ 		if (msg_context->u.bulk.status == 0)
+-			return;	/* successful bulk submission, bulk
+-				 * completion will trigger callback
+-				 */
++			goto unlock; /* Bulk completion triggers callback. */
+ 
+ 		/* failed to submit buffer, this will end badly */
+ 		pr_err("error %d on bulk submission\n",
+ 		       msg_context->u.bulk.status);
+ 
+-	} else if (msg->u.buffer_from_host.payload_in_message <=
+-		   MMAL_VC_SHORT_DATA) {
++	} else if (msg->u.buffer_from_host.payload_in_message <= MMAL_VC_SHORT_DATA &&
++		   msg->u.buffer_from_host.payload_in_message <= msg_len -
++				offsetof(struct mmal_msg, u.buffer_from_host.short_data)) {
+ 		/* data payload within message */
+ 		msg_context->u.bulk.status = inline_receive(instance, msg,
+ 							    msg_context);
+@@ -527,28 +637,24 @@
+ 	}
+ 
+ 	/* schedule the port callback */
+-	schedule_work(&msg_context->u.bulk.work);
++	queue_work(instance->callback_wq, &msg_context->u.bulk.work);
++unlock:
++	mutex_unlock(&instance->context_map_lock);
+ }
+ 
+-static void bulk_receive_cb(struct vchiq_mmal_instance *instance,
+-			    struct mmal_msg_context *msg_context)
++static void bulk_complete(struct vchiq_mmal_instance *instance, void *token, int status)
+ {
+-	msg_context->u.bulk.status = 0;
++	struct mmal_msg_context *msg_context;
+ 
+-	/* schedule the port callback */
+-	schedule_work(&msg_context->u.bulk.work);
++	mutex_lock(&instance->context_map_lock);
++	msg_context = lookup_msg_context(instance, (unsigned long)token);
++	if (msg_context) {
++		msg_context->u.bulk.status = status;
++		queue_work(instance->callback_wq, &msg_context->u.bulk.work);
++	}
++	mutex_unlock(&instance->context_map_lock);
+ }
+ 
+-static void bulk_abort_cb(struct vchiq_mmal_instance *instance,
+-			  struct mmal_msg_context *msg_context)
+-{
+-	pr_err("%s: bulk ABORTED msg_context:%p\n", __func__, msg_context);
+-
+-	msg_context->u.bulk.status = -EINTR;
+-
+-	schedule_work(&msg_context->u.bulk.work);
+-}
+-
+ /* incoming event service callback */
+ static int mmal_service_callback(struct vchiq_instance *vchiq_instance,
+ 				 enum vchiq_reason reason, struct vchiq_header *header,
+@@ -569,6 +675,10 @@
+ 	case VCHIQ_MESSAGE_AVAILABLE:
+ 		msg = (void *)header->data;
+ 		msg_len = header->size;
++		if (msg_len < sizeof(msg->h)) {
++			vchiq_release_message(vchiq_instance, handle, header);
++			break;
++		}
+ 
+ 		DBG_DUMP_MSG(msg, msg_len, "<<< reply message");
+ 
+@@ -597,42 +707,28 @@
+ 				break;
+ 			}
+ 
+-			msg_context = lookup_msg_context(instance,
+-							 msg->h.context);
+-			if (!msg_context) {
+-				pr_err("received invalid message context %u!\n",
+-				       msg->h.context);
+-				vchiq_release_message(vchiq_instance, handle, header);
+-				break;
++			mutex_lock(&instance->context_map_lock);
++			msg_context = lookup_msg_context(instance, msg->h.context);
++			if (msg_context) {
++				msg_context->u.sync.msg_handle = header;
++				msg_context->u.sync.msg = msg;
++				msg_context->u.sync.msg_len = msg_len;
++				complete(&msg_context->u.sync.cmplt);
+ 			}
+-
+-			/* fill in context values */
+-			msg_context->u.sync.msg_handle = header;
+-			msg_context->u.sync.msg = msg;
+-			msg_context->u.sync.msg_len = msg_len;
+-
+-			/* todo: should this check (completion_done()
+-			 * == 1) for no one waiting? or do we need a
+-			 * flag to tell us the completion has been
+-			 * interrupted so we can free the message and
+-			 * its context. This probably also solves the
+-			 * message arriving after interruption todo
+-			 * below
+-			 */
+-
+-			/* complete message so caller knows it happened */
+-			complete(&msg_context->u.sync.cmplt);
++			mutex_unlock(&instance->context_map_lock);
++			if (!msg_context)
++				vchiq_release_message(vchiq_instance, handle, header);
+ 			break;
+ 		}
+ 
+ 		break;
+ 
+ 	case VCHIQ_BULK_RECEIVE_DONE:
+-		bulk_receive_cb(instance, cb_data);
++		bulk_complete(instance, cb_data, 0);
+ 		break;
+ 
+ 	case VCHIQ_BULK_RECEIVE_ABORTED:
+-		bulk_abort_cb(instance, cb_data);
++		bulk_complete(instance, cb_data, -EINTR);
+ 		break;
+ 
+ 	case VCHIQ_SERVICE_CLOSED:
+@@ -657,7 +753,6 @@
+ {
+ 	struct mmal_msg_context *msg_context;
+ 	int ret;
+-	unsigned long time_left;
+ 
+ 	/* payload size must not cause message to exceed max size */
+ 	if (payload_len >
+@@ -689,64 +784,61 @@
+ 
+ 	vchiq_release_service(instance->vchiq_instance, instance->service_handle);
+ 
+-	if (ret) {
+-		pr_err("error %d queuing message\n", ret);
+-		release_msg_context(msg_context);
+-		return ret;
+-	}
++	if (!ret)
++		wait_for_completion_timeout(&msg_context->u.sync.cmplt, SYNC_MSG_TIMEOUT * HZ);
+ 
+-	time_left = wait_for_completion_timeout(&msg_context->u.sync.cmplt,
+-						SYNC_MSG_TIMEOUT * HZ);
+-	if (time_left == 0) {
+-		pr_err("timed out waiting for sync completion\n");
+-		ret = -ETIME;
+-		/* todo: what happens if the message arrives after aborting */
+-		release_msg_context(msg_context);
+-		return ret;
+-	}
+-
++	/* After removal, a late reply is released by the receive callback. */
++	remove_msg_context(msg_context);
+ 	*msg_out = msg_context->u.sync.msg;
+ 	*msg_handle = msg_context->u.sync.msg_handle;
+-	release_msg_context(msg_context);
++	kfree(msg_context);
+ 
+-	return 0;
++	if (!ret && !*msg_handle) {
++		pr_err("timed out waiting for sync completion\n");
++		return -ETIME;
++	}
++
++	return ret;
+ }
+ 
+ static void dump_port_info(struct vchiq_mmal_port *port)
+ {
+-	pr_debug("port handle:0x%x enabled:%d\n", port->handle, port->enabled);
++	pr_dbg_lvl(3, debug, "port handle:0x%x enabled:%d\n", port->handle,
++		   port->enabled);
+ 
+-	pr_debug("buffer minimum num:%d size:%d align:%d\n",
+-		 port->minimum_buffer.num,
+-		 port->minimum_buffer.size, port->minimum_buffer.alignment);
++	pr_dbg_lvl(3, debug, "buffer minimum num:%d size:%d align:%d\n",
++		   port->minimum_buffer.num,
++		   port->minimum_buffer.size, port->minimum_buffer.alignment);
+ 
+-	pr_debug("buffer recommended num:%d size:%d align:%d\n",
+-		 port->recommended_buffer.num,
+-		 port->recommended_buffer.size,
+-		 port->recommended_buffer.alignment);
++	pr_dbg_lvl(3, debug, "buffer recommended num:%d size:%d align:%d\n",
++		   port->recommended_buffer.num,
++		   port->recommended_buffer.size,
++		   port->recommended_buffer.alignment);
+ 
+-	pr_debug("buffer current values num:%d size:%d align:%d\n",
+-		 port->current_buffer.num,
+-		 port->current_buffer.size, port->current_buffer.alignment);
++	pr_dbg_lvl(3, debug, "buffer current values num:%d size:%d align:%d\n",
++		   port->current_buffer.num,
++		   port->current_buffer.size, port->current_buffer.alignment);
+ 
+-	pr_debug("elementary stream: type:%d encoding:0x%x variant:0x%x\n",
+-		 port->format.type,
+-		 port->format.encoding, port->format.encoding_variant);
++	pr_dbg_lvl(3, debug, "elementary stream: type:%d encoding:0x%x variant:0x%x\n",
++		   port->format.type,
++		   port->format.encoding, port->format.encoding_variant);
+ 
+-	pr_debug("		    bitrate:%d flags:0x%x\n",
+-		 port->format.bitrate, port->format.flags);
++	pr_dbg_lvl(3, debug, "		    bitrate:%d flags:0x%x\n",
++		   port->format.bitrate, port->format.flags);
+ 
+ 	if (port->format.type == MMAL_ES_TYPE_VIDEO) {
+-		pr_debug
+-		    ("es video format: width:%d height:%d colourspace:0x%x\n",
++		pr_dbg_lvl(3, debug,
++		    "es video format: width:%d height:%d colourspace:0x%x\n",
+ 		     port->es.video.width, port->es.video.height,
+ 		     port->es.video.color_space);
+ 
+-		pr_debug("		 : crop xywh %d,%d,%d,%d\n",
++		pr_dbg_lvl(3, debug,
++			 "		 : crop xywh %d,%d,%d,%d\n",
+ 			 port->es.video.crop.x,
+ 			 port->es.video.crop.y,
+ 			 port->es.video.crop.width, port->es.video.crop.height);
+-		pr_debug("		 : framerate %d/%d  aspect %d/%d\n",
++		pr_dbg_lvl(3, debug,
++			 "		 : framerate %d/%d  aspect %d/%d\n",
+ 			 port->es.video.frame_rate.numerator,
+ 			 port->es.video.frame_rate.denominator,
+ 			 port->es.video.par.numerator, port->es.video.par.denominator);
+@@ -780,7 +872,7 @@
+ 	struct mmal_msg *rmsg;
+ 	struct vchiq_header *rmsg_handle;
+ 
+-	pr_debug("setting port info port %p\n", port);
++	pr_dbg_lvl(1, debug, "setting port info port %p\n", port);
+ 	if (!port)
+ 		return -1;
+ 	dump_port_info(port);
+@@ -823,8 +915,8 @@
+ 	/* return operation status */
+ 	ret = -rmsg->u.port_info_get_reply.status;
+ 
+-	pr_debug("%s:result:%d component:0x%x port:%d\n", __func__, ret,
+-		 port->component->handle, port->handle);
++	pr_dbg_lvl(1, debug, "%s:result:%d component:0x%x port:%d\n", __func__,
++		   ret, port->component->handle, port->handle);
+ 
+ release_msg:
+ 	vchiq_release_message(instance->vchiq_instance, instance->service_handle, rmsg_handle);
+@@ -914,13 +1006,13 @@
+ 	       rmsg->u.port_info_get_reply.extradata,
+ 	       port->format.extradata_size);
+ 
+-	pr_debug("received port info\n");
++	pr_dbg_lvl(1, debug, "received port info\n");
+ 	dump_port_info(port);
+ 
+ release_msg:
+ 
+-	pr_debug("%s:result:%d component:0x%x port:%d\n",
+-		 __func__, ret, port->component->handle, port->handle);
++	pr_dbg_lvl(1, debug, "%s:result:%d component:0x%x port:%d\n",
++		   __func__, ret, port->component->handle, port->handle);
+ 
+ 	vchiq_release_message(instance->vchiq_instance, instance->service_handle, rmsg_handle);
+ 
+@@ -966,9 +1058,9 @@
+ 	component->outputs = rmsg->u.component_create_reply.output_num;
+ 	component->clocks = rmsg->u.component_create_reply.clock_num;
+ 
+-	pr_debug("Component handle:0x%x in:%d out:%d clock:%d\n",
+-		 component->handle,
+-		 component->inputs, component->outputs, component->clocks);
++	pr_dbg_lvl(2, debug, "Component handle:0x%x in:%d out:%d clock:%d\n",
++		   component->handle,
++		   component->inputs, component->outputs, component->clocks);
+ 
+ release_msg:
+ 	vchiq_release_message(instance->vchiq_instance, instance->service_handle, rmsg_handle);
+@@ -1137,10 +1229,9 @@
+ 
+ 	ret = -rmsg->u.port_action_reply.status;
+ 
+-	pr_debug("%s:result:%d component:0x%x port:%d action:%s(%d)\n",
+-		 __func__,
+-		 ret, port->component->handle, port->handle,
+-		 port_action_type_names[action_type], action_type);
++	pr_dbg_lvl(2, debug, "%s:result:%d component:0x%x port:%d action:%s(%d)\n",
++		   __func__, ret, port->component->handle, port->handle,
++		   port_action_type_names[action_type], action_type);
+ 
+ release_msg:
+ 	vchiq_release_message(instance->vchiq_instance, instance->service_handle, rmsg_handle);
+@@ -1184,11 +1275,11 @@
+ 
+ 	ret = -rmsg->u.port_action_reply.status;
+ 
+-	pr_debug("%s:result:%d component:0x%x port:%d action:%s(%d) connect component:0x%x connect port:%d\n",
+-		 __func__,
+-		 ret, port->component->handle, port->handle,
+-		 port_action_type_names[action_type],
+-		 action_type, connect_component_handle, connect_port_handle);
++	pr_dbg_lvl(2, debug,
++		   "%s:result:%d component:0x%x port:%d action:%s(%d) connect component:0x%x connect port:%d\n",
++		   __func__, ret, port->component->handle, port->handle,
++		   port_action_type_names[action_type],
++		   action_type, connect_component_handle, connect_port_handle);
+ 
+ release_msg:
+ 	vchiq_release_message(instance->vchiq_instance, instance->service_handle, rmsg_handle);
+@@ -1205,6 +1296,9 @@
+ 	struct mmal_msg *rmsg;
+ 	struct vchiq_header *rmsg_handle;
+ 
++	if (value_size > sizeof(m.u.port_parameter_set.value))
++		return -EINVAL;
++
+ 	m.h.type = MMAL_MSG_TYPE_PORT_PARAMETER_SET;
+ 
+ 	m.u.port_parameter_set.component_handle = port->component->handle;
+@@ -1227,9 +1321,9 @@
+ 
+ 	ret = -rmsg->u.port_parameter_set_reply.status;
+ 
+-	pr_debug("%s:result:%d component:0x%x port:%d parameter:%d\n",
+-		 __func__,
+-		 ret, port->component->handle, port->handle, parameter_id);
++	pr_dbg_lvl(1, debug, "%s:result:%d component:0x%x port:%d parameter:%d\n",
++		   __func__, ret, port->component->handle, port->handle,
++		   parameter_id);
+ 
+ release_msg:
+ 	vchiq_release_message(instance->vchiq_instance, instance->service_handle, rmsg_handle);
+@@ -1246,6 +1340,9 @@
+ 	struct mmal_msg *rmsg;
+ 	struct vchiq_header *rmsg_handle;
+ 
++	if (*value_size > sizeof(rmsg->u.port_parameter_get_reply.value))
++		return -EINVAL;
++
+ 	m.h.type = MMAL_MSG_TYPE_PORT_PARAMETER_GET;
+ 
+ 	m.u.port_parameter_get.component_handle = port->component->handle;
+@@ -1287,8 +1384,9 @@
+ 	/* Always report the size of the returned parameter to the caller */
+ 	*value_size = rmsg->u.port_parameter_get_reply.size;
+ 
+-	pr_debug("%s:result:%d component:0x%x port:%d parameter:%d\n", __func__,
+-		 ret, port->component->handle, port->handle, parameter_id);
++	pr_dbg_lvl(1, debug, "%s:result:%d component:0x%x port:%d parameter:%d\n",
++		   __func__, ret, port->component->handle, port->handle,
++		   parameter_id);
+ 
+ release_msg:
+ 	vchiq_release_message(instance->vchiq_instance, instance->service_handle, rmsg_handle);
+@@ -1307,7 +1405,7 @@
+ 	if (!port->enabled)
+ 		return 0;
+ 
+-	port->enabled = false;
++	WRITE_ONCE(port->enabled, false);
+ 
+ 	ret = port_action_port(instance, port,
+ 			       MMAL_MSG_PORT_ACTION_TYPE_DISABLE);
+@@ -1333,6 +1431,7 @@
+ 				mmalbuf->mmal_flags = 0;
+ 				mmalbuf->dts = MMAL_TIME_UNKNOWN;
+ 				mmalbuf->pts = MMAL_TIME_UNKNOWN;
++				mmalbuf->cmd = 0;
+ 				port->buffer_cb(instance,
+ 						port, 0, mmalbuf);
+ 			}
+@@ -1362,7 +1461,7 @@
+ 	if (ret)
+ 		goto done;
+ 
+-	port->enabled = true;
++	WRITE_ONCE(port->enabled, true);
+ 
+ 	if (port->buffer_cb) {
+ 		/* send buffer headers to videocore */
+@@ -1426,9 +1525,10 @@
+ 		return -EINTR;
+ 
+ 	ret = port_parameter_set(instance, port, parameter, value, value_size);
++	if (parameter == MMAL_PARAMETER_ZERO_COPY && !ret && value_size == sizeof(u32))
++		port->zero_copy = !!*(u32 *)value;
+ 
+ 	mutex_unlock(&instance->vchiq_mutex);
+-
+ 	return ret;
+ }
+ EXPORT_SYMBOL_GPL(vchiq_mmal_port_parameter_set);
+@@ -1470,7 +1570,7 @@
+ 		goto unlock;
+ 	}
+ 
+-	port->buffer_cb = buffer_cb;
++	WRITE_ONCE(port->buffer_cb, buffer_cb);
+ 
+ 	ret = port_enable(instance, port);
+ 
+@@ -1486,8 +1586,7 @@
+ {
+ 	int ret;
+ 
+-	if (mutex_lock_interruptible(&instance->vchiq_mutex))
+-		return -EINTR;
++	mutex_lock(&instance->vchiq_mutex);
+ 
+ 	if (!port->enabled) {
+ 		mutex_unlock(&instance->vchiq_mutex);
+@@ -1541,7 +1640,7 @@
+ 	if (!dst) {
+ 		/* do not make new connection */
+ 		ret = 0;
+-		pr_debug("not making new connection\n");
++		pr_dbg_lvl(3, debug, "not making new connection\n");
+ 		goto release_unlock;
+ 	}
+ 
+@@ -1559,14 +1658,14 @@
+ 	/* set new format */
+ 	ret = port_info_set(instance, dst);
+ 	if (ret) {
+-		pr_debug("setting port info failed\n");
++		pr_dbg_lvl(1, debug, "setting port info failed\n");
+ 		goto release_unlock;
+ 	}
+ 
+ 	/* read what has actually been set */
+ 	ret = port_info_get(instance, dst);
+ 	if (ret) {
+-		pr_debug("read back port info failed\n");
++		pr_dbg_lvl(1, debug, "read back port info failed\n");
+ 		goto release_unlock;
+ 	}
+ 
+@@ -1575,9 +1674,9 @@
+ 				 MMAL_MSG_PORT_ACTION_TYPE_CONNECT,
+ 				 dst->component->handle, dst->handle);
+ 	if (ret < 0) {
+-		pr_debug("connecting port %d:%d to %d:%d failed\n",
+-			 src->component->handle, src->handle,
+-			 dst->component->handle, dst->handle);
++		pr_dbg_lvl(2, debug, "connecting port %d:%d to %d:%d failed\n",
++			   src->component->handle, src->handle,
++			   dst->component->handle, dst->handle);
+ 		goto release_unlock;
+ 	}
+ 	src->connected = dst;
+@@ -1590,25 +1689,73 @@
+ }
+ EXPORT_SYMBOL_GPL(vchiq_mmal_port_connect_tunnel);
+ 
+-int vchiq_mmal_submit_buffer(struct vchiq_mmal_instance *instance,
+-			     struct vchiq_mmal_port *port,
+-			     struct mmal_buffer *buffer)
++static int submit_buffer(struct vchiq_mmal_instance *instance,
++			 struct vchiq_mmal_port *port, struct mmal_buffer *buffer,
++			 bool queue_disabled)
+ {
+ 	unsigned long flags = 0;
+-	int ret;
++	int ret = 0;
+ 
+-	ret = buffer_from_host(instance, port, buffer);
+-	if (ret == -EINVAL) {
++	mutex_lock(&instance->vchiq_mutex);
++	if (!queue_disabled && !port->enabled) {
++		ret = -EPIPE;
++		goto unlock;
++	}
++
++	/*
++	 * We really want to do this in mmal_vchi_buffer_init but can't as
++	 * videobuf2 won't let us have the dmabuf there.
++	 */
++	if (port->zero_copy && buffer->dma_buf && !buffer->vcsm_handle) {
++		pr_dbg_lvl(2, debug, "%s: import dmabuf %p\n",
++			   __func__, buffer->dma_buf);
++		ret = vc_sm_cma_import_dmabuf(buffer->dma_buf,
++					      &buffer->vcsm_handle);
++		if (ret) {
++			pr_err("%s: vc_sm_import_dmabuf_fd failed, ret %d\n",
++			       __func__, ret);
++			goto unlock;
++		}
++
++		buffer->vc_handle = vc_sm_cma_int_handle(buffer->vcsm_handle);
++		if (!buffer->vc_handle) {
++			vc_sm_cma_free(buffer->vcsm_handle);
++			buffer->vcsm_handle = NULL;
++			ret = -EIO;
++			goto unlock;
++		}
++		pr_dbg_lvl(2, debug, "%s: import dmabuf %p - got vc handle %08X\n",
++			   __func__, buffer->dma_buf, buffer->vc_handle);
++	}
++
++	if (port->enabled) {
++		ret = buffer_from_host(instance, port, buffer);
++	} else {
+ 		/* Port is disabled. Queue for when it is enabled. */
+ 		spin_lock_irqsave(&port->slock, flags);
+ 		list_add_tail(&buffer->list, &port->buffers);
+ 		spin_unlock_irqrestore(&port->slock, flags);
+ 	}
+ 
+-	return 0;
++unlock:
++	mutex_unlock(&instance->vchiq_mutex);
++	return ret;
+ }
++
++int vchiq_mmal_submit_buffer(struct vchiq_mmal_instance *instance,
++			     struct vchiq_mmal_port *port, struct mmal_buffer *buffer)
++{
++	return submit_buffer(instance, port, buffer, true);
++}
+ EXPORT_SYMBOL_GPL(vchiq_mmal_submit_buffer);
+ 
++int vchiq_mmal_resubmit_buffer(struct vchiq_mmal_instance *instance,
++			       struct vchiq_mmal_port *port, struct mmal_buffer *buffer)
++{
++	return submit_buffer(instance, port, buffer, false);
++}
++EXPORT_SYMBOL_GPL(vchiq_mmal_resubmit_buffer);
++
+ int mmal_vchi_buffer_init(struct vchiq_mmal_instance *instance,
+ 			  struct mmal_buffer *buf)
+ {
+@@ -1617,6 +1764,8 @@
+ 	if (IS_ERR(msg_context))
+ 		return (PTR_ERR(msg_context));
+ 
++	INIT_WORK(&msg_context->u.bulk.work, buffer_work_cb);
++	INIT_WORK(&msg_context->u.bulk.buffer_to_host_work, buffer_to_host_work_cb);
+ 	buf->msg_context = msg_context;
+ 	return 0;
+ }
+@@ -1626,14 +1775,73 @@
+ {
+ 	struct mmal_msg_context *msg_context = buf->msg_context;
+ 
+-	if (msg_context)
+-		release_msg_context(msg_context);
+-	buf->msg_context = NULL;
++	if (msg_context) {
++		remove_msg_context(msg_context);
++		cancel_work_sync(&msg_context->u.bulk.buffer_to_host_work);
++		cancel_work_sync(&msg_context->u.bulk.work);
++		kfree(msg_context);
++		buf->msg_context = NULL;
++	}
+ 
++	if (buf->vcsm_handle) {
++		int ret;
++
++		pr_dbg_lvl(2, debug, "%s: vc_sm_cma_free on handle %p\n", __func__,
++			   buf->vcsm_handle);
++		ret = vc_sm_cma_free(buf->vcsm_handle);
++		if (ret)
++			pr_err("%s: vcsm_free failed, ret %d\n", __func__, ret);
++		buf->vcsm_handle = 0;
++	}
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(mmal_vchi_buffer_cleanup);
+ 
++static int init_event_context(struct vchiq_mmal_instance *instance,
++			      struct vchiq_mmal_port *port)
++{
++	struct mmal_event_context *event;
++
++	event = kzalloc_obj(*event);
++	if (!event)
++		return -ENOMEM;
++
++	event->instance = instance;
++	event->port = port;
++	event->buffer.buffer = event->data;
++	event->buffer.buffer_size = sizeof(event->data);
++	event->buffer.pts = MMAL_TIME_UNKNOWN;
++	event->buffer.dts = MMAL_TIME_UNKNOWN;
++	INIT_WORK(&event->work, event_work_cb);
++	port->event_context = event;
++	return 0;
++}
++
++static void free_event_context(struct vchiq_mmal_port *port)
++{
++	struct mmal_event_context *event = port->event_context;
++
++	if (!event)
++		return;
++
++	cancel_work_sync(&event->work);
++	kfree(event);
++	port->event_context = NULL;
++}
++
++static void release_all_event_contexts(struct vchiq_mmal_component *component)
++{
++	int idx;
++
++	for (idx = 0; idx < component->inputs; idx++)
++		free_event_context(&component->input[idx]);
++	for (idx = 0; idx < component->outputs; idx++)
++		free_event_context(&component->output[idx]);
++	for (idx = 0; idx < component->clocks; idx++)
++		free_event_context(&component->clock[idx]);
++	free_event_context(&component->control);
++}
++
+ /* Initialise a mmal component and its ports
+  *
+  */
+@@ -1683,6 +1891,9 @@
+ 	ret = port_info_get(instance, &component->control);
+ 	if (ret < 0)
+ 		goto release_component;
++	ret = init_event_context(instance, &component->control);
++	if (ret)
++		goto release_component;
+ 
+ 	for (idx = 0; idx < component->inputs; idx++) {
+ 		component->input[idx].type = MMAL_PORT_TYPE_INPUT;
+@@ -1693,6 +1904,9 @@
+ 		ret = port_info_get(instance, &component->input[idx]);
+ 		if (ret < 0)
+ 			goto release_component;
++		ret = init_event_context(instance, &component->input[idx]);
++		if (ret)
++			goto release_component;
+ 	}
+ 
+ 	for (idx = 0; idx < component->outputs; idx++) {
+@@ -1704,6 +1918,9 @@
+ 		ret = port_info_get(instance, &component->output[idx]);
+ 		if (ret < 0)
+ 			goto release_component;
++		ret = init_event_context(instance, &component->output[idx]);
++		if (ret)
++			goto release_component;
+ 	}
+ 
+ 	for (idx = 0; idx < component->clocks; idx++) {
+@@ -1715,8 +1932,14 @@
+ 		ret = port_info_get(instance, &component->clock[idx]);
+ 		if (ret < 0)
+ 			goto release_component;
++		ret = init_event_context(instance, &component->clock[idx]);
++		if (ret)
++			goto release_component;
+ 	}
+ 
++	mutex_lock(&instance->event_lock);
++	component->events_enabled = true;
++	mutex_unlock(&instance->event_lock);
+ 	*component_out = component;
+ 
+ 	mutex_unlock(&instance->vchiq_mutex);
+@@ -1725,6 +1948,7 @@
+ 
+ release_component:
+ 	destroy_component(instance, component);
++	release_all_event_contexts(component);
+ unlock:
+ 	if (component)
+ 		component->in_use = false;
+@@ -1742,16 +1966,23 @@
+ {
+ 	int ret;
+ 
+-	if (mutex_lock_interruptible(&instance->vchiq_mutex))
+-		return -EINTR;
++	/*
++	 * Stop event admission before freeing event work. A callback can take
++	 * vchiq_mutex, so drain it before taking that mutex here.
++	 */
++	mutex_lock(&instance->event_lock);
++	component->events_enabled = false;
++	mutex_unlock(&instance->event_lock);
++	release_all_event_contexts(component);
+ 
++	mutex_lock(&instance->vchiq_mutex);
+ 	if (component->enabled)
+-		ret = disable_component(instance, component);
++		disable_component(instance, component);
+ 
+ 	ret = destroy_component(instance, component);
+-
+-	component->in_use = false;
+-
++	mutex_lock(&instance->event_lock);
++	memset(component, 0, sizeof(*component));
++	mutex_unlock(&instance->event_lock);
+ 	mutex_unlock(&instance->vchiq_mutex);
+ 
+ 	return ret;
+@@ -1776,7 +2007,7 @@
+ 
+ 	ret = enable_component(instance, component);
+ 	if (ret == 0)
+-		component->enabled = true;
++		component->enabled = 1;
+ 
+ 	mutex_unlock(&instance->vchiq_mutex);
+ 
+@@ -1846,6 +2077,7 @@
+ 
+ 	vchiq_shutdown(instance->vchiq_instance);
+ 	destroy_workqueue(instance->bulk_wq);
++	destroy_workqueue(instance->callback_wq);
+ 
+ 	idr_destroy(&instance->context_map);
+ 
+@@ -1906,6 +2138,7 @@
+ 	}
+ 
+ 	mutex_init(&instance->vchiq_mutex);
++	mutex_init(&instance->event_lock);
+ 
+ 	instance->vchiq_instance = vchiq_instance;
+ 
+@@ -1914,17 +2147,21 @@
+ 
+ 	params.userdata = instance;
+ 
+-	instance->bulk_wq = alloc_ordered_workqueue("mmal-vchiq",
+-						    WQ_MEM_RECLAIM);
+-	if (!instance->bulk_wq)
++	err = -ENOMEM;
++	instance->callback_wq = alloc_ordered_workqueue("mmal-callback", WQ_MEM_RECLAIM);
++	if (!instance->callback_wq)
+ 		goto err_free;
++	instance->bulk_wq = alloc_ordered_workqueue("mmal-vchiq", WQ_MEM_RECLAIM);
++	if (!instance->bulk_wq)
++		goto err_callback_wq;
+ 
+ 	status = vchiq_open_service(vchiq_instance, &params,
+ 				    &instance->service_handle);
+ 	if (status) {
+ 		pr_err("Failed to open VCHI service connection (status=%d)\n",
+ 		       status);
+-		goto err_close_services;
++		err = status;
++		goto err_bulk_wq;
+ 	}
+ 
+ 	vchiq_release_service(instance->vchiq_instance, instance->service_handle);
+@@ -1933,10 +2170,12 @@
+ 
+ 	return 0;
+ 
+-err_close_services:
+-	vchiq_close_service(instance->vchiq_instance, instance->service_handle);
++err_bulk_wq:
+ 	destroy_workqueue(instance->bulk_wq);
++err_callback_wq:
++	destroy_workqueue(instance->callback_wq);
+ err_free:
++	idr_destroy(&instance->context_map);
+ 	kfree(instance);
+ err_shutdown_vchiq:
+ 	vchiq_shutdown(vchiq_instance);
+--- a/drivers/platform/raspberrypi/vchiq-mmal/mmal-vchiq.h
++++ b/drivers/platform/raspberrypi/vchiq-mmal/mmal-vchiq.h
+@@ -49,6 +49,7 @@
+ 
+ struct vchiq_mmal_port {
+ 	bool enabled;
++	u32 zero_copy:1;
+ 	u32 handle;
+ 	u32 type; /* port type, cached to use on port info set */
+ 	u32 index; /* port index, cached to use on port info set */
+@@ -79,11 +80,14 @@
+ 	vchiq_mmal_buffer_cb buffer_cb;
+ 	/* callback context */
+ 	void *cb_ctx;
++
++	struct mmal_event_context *event_context;
+ };
+ 
+ struct vchiq_mmal_component {
+ 	bool in_use;
+ 	bool enabled;
++	bool events_enabled;
+ 	u32 handle;  /* VideoCore handle for component */
+ 	u32 inputs;  /* Number of input ports */
+ 	u32 outputs; /* Number of output ports */
+@@ -156,6 +160,10 @@
+ 			     struct vchiq_mmal_port *port,
+ 			     struct mmal_buffer *buf);
+ 
++/* Recycle a returned buffer only if the port has not been disabled. */
++int vchiq_mmal_resubmit_buffer(struct vchiq_mmal_instance *instance,
++			       struct vchiq_mmal_port *port, struct mmal_buffer *buf);
++
+ int mmal_vchi_buffer_init(struct vchiq_mmal_instance *instance,
+ 			  struct mmal_buffer *buf);
+ int mmal_vchi_buffer_cleanup(struct mmal_buffer *buf);

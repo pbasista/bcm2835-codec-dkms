@@ -1,0 +1,1011 @@
+Adapt the pinned GPL V4L2/MMAL port to a single external decoder module.
+
+--- a/mmal/mmal-vchiq.c
++++ b/mmal/mmal-vchiq.c
+@@ -33,7 +33,7 @@
+ #include "mmal-vchiq.h"
+ #include "mmal-msg.h"
+ 
+-#include "../vc-sm-cma/vc_sm_knl.h"
++#include "bcm2835-codec-vchiq.h"
+ 
+ #define pr_dbg_lvl(__level, __debug, __fmt, __arg...)		\
+ 	do {							\
+@@ -42,8 +42,8 @@
+ 	} while (0)
+ 
+ static unsigned int debug;
+-module_param(debug, uint, 0644);
+-MODULE_PARM_DESC(debug, "activates debug info (0-3)");
++module_param_named(mmal_debug, debug, uint, 0644);
++MODULE_PARM_DESC(mmal_debug, "MMAL debug level (0-3)");
+ 
+ /*
+  * maximum number of components supported.
+@@ -190,6 +190,7 @@
+ };
+ 
+ struct vchiq_mmal_instance {
++	struct device *dev;
+ 	unsigned int service_handle;
+ 
+ 	/* ensure serialised access to service */
+@@ -1707,23 +1708,16 @@
+ 	 * videobuf2 won't let us have the dmabuf there.
+ 	 */
+ 	if (port->zero_copy && buffer->dma_buf && !buffer->vcsm_handle) {
++		struct rb_sm_buffer *handle;
++
+ 		pr_dbg_lvl(2, debug, "%s: import dmabuf %p\n",
+ 			   __func__, buffer->dma_buf);
+-		ret = vc_sm_cma_import_dmabuf(buffer->dma_buf,
+-					      &buffer->vcsm_handle);
+-		if (ret) {
+-			pr_err("%s: vc_sm_import_dmabuf_fd failed, ret %d\n",
+-			       __func__, ret);
++		ret = rb_sm_import(instance->dev, buffer->dma_buf, &handle);
++		if (ret)
+ 			goto unlock;
+-		}
+ 
+-		buffer->vc_handle = vc_sm_cma_int_handle(buffer->vcsm_handle);
+-		if (!buffer->vc_handle) {
+-			vc_sm_cma_free(buffer->vcsm_handle);
+-			buffer->vcsm_handle = NULL;
+-			ret = -EIO;
+-			goto unlock;
+-		}
++		buffer->vcsm_handle = handle;
++		buffer->vc_handle = rb_sm_handle(handle);
+ 		pr_dbg_lvl(2, debug, "%s: import dmabuf %p - got vc handle %08X\n",
+ 			   __func__, buffer->dma_buf, buffer->vc_handle);
+ 	}
+@@ -1784,14 +1778,9 @@
+ 	}
+ 
+ 	if (buf->vcsm_handle) {
+-		int ret;
+-
+-		pr_dbg_lvl(2, debug, "%s: vc_sm_cma_free on handle %p\n", __func__,
+-			   buf->vcsm_handle);
+-		ret = vc_sm_cma_free(buf->vcsm_handle);
+-		if (ret)
+-			pr_err("%s: vcsm_free failed, ret %d\n", __func__, ret);
+-		buf->vcsm_handle = 0;
++		rb_sm_free(buf->vcsm_handle);
++		buf->vcsm_handle = NULL;
++		buf->vc_handle = 0;
+ 	}
+ 	return 0;
+ }
+@@ -2100,7 +2089,6 @@
+ 		.callback		= mmal_service_callback,
+ 		.userdata		= NULL,
+ 	};
+-	struct vchiq_drv_mgmt *mgmt = dev_get_drvdata(dev->parent);
+ 
+ 	/* compile time checks to ensure structure size as they are
+ 	 * directly (de)serialised from memory.
+@@ -2116,7 +2104,7 @@
+ 	BUILD_BUG_ON(sizeof(struct mmal_port) != 64);
+ 
+ 	/* create a vchi instance */
+-	status = vchiq_initialise(&mgmt->state, &vchiq_instance);
++	status = rb_vchiq_initialise(dev, &vchiq_instance);
+ 	if (status) {
+ 		pr_err("Failed to initialise VCHI instance (status=%d)\n",
+ 		       status);
+@@ -2140,6 +2128,7 @@
+ 	mutex_init(&instance->vchiq_mutex);
+ 	mutex_init(&instance->event_lock);
+ 
++	instance->dev = dev;
+ 	instance->vchiq_instance = vchiq_instance;
+ 
+ 	mutex_init(&instance->context_map_lock);
+--- a/codec/bcm2835-v4l2-codec.c
++++ b/codec/bcm2835-v4l2-codec.c
+@@ -22,6 +22,7 @@
+  */
+ #include <linux/dma-buf.h>
+ #include <linux/module.h>
++#include <linux/rwsem.h>
+ #include <linux/delay.h>
+ #include <linux/fs.h>
+ #include <linux/timer.h>
+@@ -36,16 +37,14 @@
+ #include <media/v4l2-event.h>
+ #include <media/videobuf2-dma-contig.h>
+ 
+-#include <linux/raspberrypi/vchiq_bus.h>
++#include "bcm2835-codec-vchiq.h"
++#include "mmal-encodings.h"
++#include "mmal-msg.h"
++#include "mmal-parameters.h"
++#include "mmal-vchiq.h"
+ 
+-#include "../../../platform/raspberrypi/vc-sm-cma/vc_sm_knl.h"
+-#include "../../../platform/raspberrypi/vchiq-mmal/mmal-encodings.h"
+-#include "../../../platform/raspberrypi/vchiq-mmal/mmal-msg.h"
+-#include "../../../platform/raspberrypi/vchiq-mmal/mmal-parameters.h"
+-#include "../../../platform/raspberrypi/vchiq-mmal/mmal-vchiq.h"
++#define V4L2_PIX_FMT_NV12_COL128 v4l2_fourcc('N', 'C', '1', '2')
+ 
+-MODULE_IMPORT_NS("DMA_BUF");
+-
+ /*
+  * Default /dev/videoN node numbers for decode and encode.
+  * Deliberately avoid the very low numbers as these are often taken by webcams
+@@ -55,22 +54,10 @@
+ module_param(decode_video_nr, int, 0644);
+ MODULE_PARM_DESC(decode_video_nr, "decoder video device number");
+ 
+-static int encode_video_nr = 11;
+-module_param(encode_video_nr, int, 0644);
+-MODULE_PARM_DESC(encode_video_nr, "encoder video device number");
++static bool cacheable_capture = true;
++module_param(cacheable_capture, bool, 0444);
++MODULE_PARM_DESC(cacheable_capture, "Use cached MMAP buffers for decoder CAPTURE");
+ 
+-static int isp_video_nr = 12;
+-module_param(isp_video_nr, int, 0644);
+-MODULE_PARM_DESC(isp_video_nr, "isp video device number");
+-
+-static int deinterlace_video_nr = 18;
+-module_param(deinterlace_video_nr, int, 0644);
+-MODULE_PARM_DESC(deinterlace_video_nr, "deinterlace video device number");
+-
+-static int encode_image_nr = 31;
+-module_param(encode_image_nr, int, 0644);
+-MODULE_PARM_DESC(encode_image_nr, "encoder image device number");
+-
+ /*
+  * Workaround for GStreamer v4l2convert component not considering Bayer formats
+  * as raw, and therefore not considering a V4L2 device that supports them as
+@@ -101,14 +88,6 @@
+ 	NUM_ROLES
+ };
+ 
+-static const char * const roles[] = {
+-	"decode",
+-	"encode",
+-	"isp",
+-	"image_fx",
+-	"encode_image",
+-};
+-
+ static const char * const components[] = {
+ 	"ril.video_decode",
+ 	"ril.video_encode",
+@@ -677,7 +656,7 @@
+ };
+ 
+ struct bcm2835_codec_dev {
+-	struct vchiq_device    *device;
++	struct device *device;
+ 	struct bcm2835_codec_driver *driver;
+ 
+ 	/* v4l2 devices */
+@@ -685,6 +664,8 @@
+ 	struct video_device	vfd;
+ 	/* mutex for the v4l2 device */
+ 	struct mutex		dev_mutex;
++	struct rw_semaphore	io_gate;
++	struct list_head	contexts;
+ 	atomic_t		num_inst;
+ 
+ 	/* allocated mmal instance and components */
+@@ -706,6 +687,7 @@
+ 
+ struct bcm2835_codec_ctx {
+ 	struct v4l2_fh		fh;
++	struct list_head	list;
+ 	struct bcm2835_codec_dev	*dev;
+ 
+ 	struct v4l2_ctrl_handler hdl;
+@@ -715,6 +697,9 @@
+ 	bool component_enabled;
+ 	struct mutex event_lock;
+ 	bool closing;
++	bool capture_format_pending;
++	struct mmal_video_format capture_event_format;
++	unsigned int capture_min_buffers;
+ 
+ 	enum v4l2_colorspace	colorspace;
+ 	enum v4l2_ycbcr_encoding ycbcr_enc;
+@@ -737,15 +722,10 @@
+ };
+ 
+ struct bcm2835_codec_driver {
+-	struct vchiq_device    *device;
+-	struct media_device	mdev;
++	struct device *device;
++	struct media_device mdev;
+ 	bool ready;
+-
+-	struct bcm2835_codec_dev *encode;
+-	struct bcm2835_codec_dev *decode;
+-	struct bcm2835_codec_dev *isp;
+-	struct bcm2835_codec_dev *deinterlace;
+-	struct bcm2835_codec_dev *encode_image;
++	struct bcm2835_codec_dev decode;
+ };
+ 
+ enum {
+@@ -965,6 +945,20 @@
+ 	port->current_buffer.size = q_data->sizeimage;
+ };
+ 
++static void setup_mmal_capture_change(struct bcm2835_codec_ctx *ctx,
++				      struct vchiq_mmal_port *port)
++{
++	const struct mmal_video_format *source = &ctx->capture_event_format;
++
++	lockdep_assert_held(&ctx->event_lock);
++	setup_mmal_port_format(ctx, &ctx->q_data[V4L2_M2M_DST], port);
++	port->es.video.crop.x = source->crop.x;
++	port->es.video.crop.y = source->crop.y;
++	port->es.video.par = source->par;
++	port->es.video.frame_rate = source->frame_rate;
++	port->es.video.color_space = source->color_space;
++}
++
+ static void ip_buffer_cb(struct vchiq_mmal_instance *instance,
+ 			 struct vchiq_mmal_port *port, int status,
+ 			 struct mmal_buffer *mmal_buf)
+@@ -1126,6 +1120,10 @@
+ 	q_data->aspect_ratio.numerator = format->es.video.par.numerator;
+ 	q_data->aspect_ratio.denominator = format->es.video.par.denominator;
+ 
++	ctx->capture_event_format = format->es.video;
++	ctx->capture_min_buffers = format->buffer_num_min;
++	ctx->capture_format_pending = true;
++
+ 	ret = vchiq_mmal_port_parameter_get(ctx->dev->instance,
+ 					    &ctx->component->output[0],
+ 					    MMAL_PARAMETER_VIDEO_INTERLACE_TYPE,
+@@ -1175,7 +1173,7 @@
+ 		if (mmal_buf->cmd == MMAL_EVENT_FORMAT_CHANGED &&
+ 		    mmal_buf->length >= offsetof(struct mmal_msg_event_format_changed, extradata)) {
+ 			mutex_lock(&ctx->event_lock);
+-			if (!ctx->closing)
++			if (!ctx->closing && READ_ONCE(ctx->component->input[0].enabled))
+ 				handle_fmt_changed(ctx, mmal_buf);
+ 			mutex_unlock(&ctx->event_lock);
+ 		}
+@@ -1405,6 +1403,8 @@
+ 		/* Format found */
+ 		fmt = &fmts->list[f->index];
+ 		f->pixelformat = fmt->fourcc;
++		if (f->pixelformat == V4L2_PIX_FMT_NV12_COL128)
++			strscpy(f->description, "Y/CbCr 4:2:0 (128b cols)", sizeof(f->description));
+ 		f->flags = fmt->flags;
+ 		return 0;
+ 	}
+@@ -2494,11 +2494,64 @@
+ 	return ret;
+ }
+ 
++/*
++ * Firmware pauses on MMAL_EVENT_FORMAT_CHANGED even if no CAPTURE allocation
++ * changes. Commit the new format before indicating that the decoder resumed.
++ * Keep compatible queued buffers owned by firmware; STREAMOFF/STREAMON is
++ * still available when userspace needs to provide a new allocation.
++ */
++static int bcm2835_codec_resume_decode(struct bcm2835_codec_ctx *ctx)
++{
++	struct vb2_queue *vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx,
++					      V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
++	struct vchiq_mmal_port *port;
++	unsigned int i;
++	u32 buffer_size;
++	int ret = 0;
++
++	mutex_lock(&ctx->event_lock);
++	if (!ctx->capture_format_pending)
++		goto clear_last;
++	if (!vb2_is_streaming(vq)) {
++		ret = -EINVAL;
++		goto unlock;
++	}
++
++	/* Do not recommit a layout that exceeds buffers already in firmware. */
++	port = &ctx->component->output[0];
++	if (vb2_get_num_buffers(vq) < ctx->capture_min_buffers ||
++	    port->current_buffer.num < ctx->capture_min_buffers) {
++		ret = -ENOSPC;
++		goto unlock;
++	}
++	buffer_size = max(port->current_buffer.size,
++			  ctx->q_data[V4L2_M2M_DST].sizeimage);
++	for (i = 0; i < vq->max_num_buffers; i++) {
++		struct vb2_buffer *vb = vb2_get_buffer(vq, i);
++
++		if (vb && vb2_plane_size(vb, 0) < buffer_size) {
++			ret = -ENOSPC;
++			goto unlock;
++		}
++	}
++
++	setup_mmal_capture_change(ctx, port);
++	port->current_buffer.size = buffer_size;
++	ret = vchiq_mmal_port_set_format(ctx->dev->instance, port);
++	if (ret)
++		goto unlock;
++	ctx->capture_format_pending = false;
++clear_last:
++	vb2_clear_last_buffer_dequeued(vq);
++unlock:
++	mutex_unlock(&ctx->event_lock);
++	return ret;
++}
++
+ static int vidioc_decoder_cmd(struct file *file, void *priv,
+ 			      struct v4l2_decoder_cmd *cmd)
+ {
+ 	struct bcm2835_codec_ctx *ctx = file2ctx(file);
+-	struct vb2_queue *dst_vq;
+ 	int ret;
+ 
+ 	v4l2_dbg(2, debug, &ctx->dev->v4l2_dev, "%s, cmd %u", __func__,
+@@ -2512,16 +2565,11 @@
+ 		return bcm2835_codec_submit_eos(ctx);
+ 
+ 	case V4L2_DEC_CMD_START:
+-		dst_vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx,
+-					 V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+-		vb2_clear_last_buffer_dequeued(dst_vq);
+-		break;
++		return bcm2835_codec_resume_decode(ctx);
+ 
+ 	default:
+ 		return -EINVAL;
+ 	}
+-
+-	return 0;
+ }
+ 
+ static int vidioc_try_encoder_cmd(struct file *file, void *priv,
+@@ -2597,6 +2645,26 @@
+ 	return 0;
+ }
+ 
++static int bcm2835_codec_reqbufs(struct file *file, void *priv,
++				 struct v4l2_requestbuffers *req)
++{
++	if (cacheable_capture && req->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
++	    req->memory == V4L2_MEMORY_MMAP && req->count)
++		req->flags |= V4L2_MEMORY_FLAG_NON_COHERENT;
++
++	return v4l2_m2m_ioctl_reqbufs(file, priv, req);
++}
++
++static int bcm2835_codec_create_bufs(struct file *file, void *priv,
++				     struct v4l2_create_buffers *create)
++{
++	if (cacheable_capture && create->format.type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
++	    create->memory == V4L2_MEMORY_MMAP && create->count)
++		create->flags |= V4L2_MEMORY_FLAG_NON_COHERENT;
++
++	return v4l2_m2m_ioctl_create_bufs(file, priv, create);
++}
++
+ static const struct v4l2_ioctl_ops bcm2835_codec_ioctl_ops = {
+ 	.vidioc_querycap	= vidioc_querycap,
+ 
+@@ -2610,12 +2678,12 @@
+ 	.vidioc_try_fmt_vid_out_mplane	= vidioc_try_fmt_vid_out,
+ 	.vidioc_s_fmt_vid_out_mplane	= vidioc_s_fmt_vid_out,
+ 
+-	.vidioc_reqbufs		= v4l2_m2m_ioctl_reqbufs,
++	.vidioc_reqbufs		= bcm2835_codec_reqbufs,
+ 	.vidioc_querybuf	= v4l2_m2m_ioctl_querybuf,
+ 	.vidioc_qbuf		= v4l2_m2m_ioctl_qbuf,
+ 	.vidioc_dqbuf		= v4l2_m2m_ioctl_dqbuf,
+ 	.vidioc_prepare_buf	= v4l2_m2m_ioctl_prepare_buf,
+-	.vidioc_create_bufs	= v4l2_m2m_ioctl_create_bufs,
++	.vidioc_create_bufs	= bcm2835_codec_create_bufs,
+ 	.vidioc_expbuf		= v4l2_m2m_ioctl_expbuf,
+ 
+ 	.vidioc_streamon	= v4l2_m2m_ioctl_streamon,
+@@ -2929,8 +2997,7 @@
+ 		get_dma_buf(buf->mmal.dma_buf);
+ 		return 0;
+ 	case VB2_MEMORY_MMAP:
+-		return vb2_core_expbuf_dmabuf(vb->vb2_queue, vb->vb2_queue->type,
+-					    vb, 0, O_RDWR, &buf->mmal.dma_buf);
++		return rb_vb2_export(vb, 0, O_RDWR, &buf->mmal.dma_buf);
+ 	default:
+ 		return -EINVAL;
+ 	}
+@@ -3049,18 +3116,26 @@
+ 		port->current_buffer.num = num_buffers;
+ 	}
+ 
+-	if (count < port->minimum_buffer.num)
+-		count = port->minimum_buffer.num;
+-
+-	if (port->current_buffer.num < count + 1) {
+-		v4l2_dbg(2, debug, &ctx->dev->v4l2_dev, "%s: ctx:%p, buffer count changed %u to %u\n",
+-			 __func__, ctx, port->current_buffer.num, count + 1);
+-
++	count = max(count, port->minimum_buffer.num);
++	if (!output)
++		mutex_lock(&ctx->event_lock);
++	if (!output && ctx->capture_format_pending) {
++		count = max(count, ctx->capture_min_buffers);
++		setup_mmal_capture_change(ctx, port);
++		port->current_buffer.num = max(port->current_buffer.num, count + 1);
++		ret = vchiq_mmal_port_set_format(dev->instance, port);
++		if (!ret)
++			ctx->capture_format_pending = false;
++	} else if (port->current_buffer.num < count + 1) {
+ 		port->current_buffer.num = count + 1;
+ 		ret = vchiq_mmal_port_set_format(dev->instance, port);
+-		if (ret)
+-			goto error;
++	} else {
++		ret = 0;
+ 	}
++	if (!output)
++		mutex_unlock(&ctx->event_lock);
++	if (ret)
++		goto error;
+ 
+ 	if (dev->role == DECODE &&
+ 	    q->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE &&
+@@ -3179,8 +3254,12 @@
+ 		ctx->component_enabled = false;
+ 	}
+ 
+-	if (V4L2_TYPE_IS_OUTPUT(q->type))
++	if (V4L2_TYPE_IS_OUTPUT(q->type)) {
+ 		mmal_vchi_buffer_cleanup(&q_data->eos_buffer.mmal);
++		mutex_lock(&ctx->event_lock);
++		ctx->capture_format_pending = false;
++		mutex_unlock(&ctx->event_lock);
++	}
+ 
+ 	v4l2_dbg(1, debug, &ctx->dev->v4l2_dev, "%s: done\n", __func__);
+ }
+@@ -3207,7 +3286,7 @@
+ 	src_vq->buf_struct_size = sizeof(struct m2m_mmal_buffer);
+ 	src_vq->ops = &bcm2835_codec_qops;
+ 	src_vq->mem_ops = &vb2_dma_contig_memops;
+-	src_vq->dev = &ctx->dev->device->dev;
++	src_vq->dev = ctx->dev->device;
+ 	src_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
+ 	src_vq->lock = &ctx->dev->dev_mutex;
+ 
+@@ -3217,11 +3296,13 @@
+ 
+ 	dst_vq->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+ 	dst_vq->io_modes = VB2_MMAP | VB2_DMABUF;
++	/* vb2 DMA-contig owns CPU/device cache sync at each queue hand-off. */
++	dst_vq->allow_cache_hints = cacheable_capture;
+ 	dst_vq->drv_priv = ctx;
+ 	dst_vq->buf_struct_size = sizeof(struct m2m_mmal_buffer);
+ 	dst_vq->ops = &bcm2835_codec_qops;
+ 	dst_vq->mem_ops = &vb2_dma_contig_memops;
+-	dst_vq->dev = &ctx->dev->device->dev;
++	dst_vq->dev = ctx->dev->device;
+ 	dst_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
+ 	dst_vq->lock = &ctx->dev->dev_mutex;
+ 
+@@ -3548,6 +3629,7 @@
+ 	ctx->fh.m2m_ctx->ignore_cap_streaming = true;
+ 
+ 	v4l2_fh_add(&ctx->fh, file);
++	list_add(&ctx->list, &dev->contexts);
+ 	atomic_inc(&dev->num_inst);
+ 
+ 	mutex_unlock(&dev->dev_mutex);
+@@ -3562,43 +3644,90 @@
+ 	return rc;
+ }
+ 
+-static int bcm2835_codec_release(struct file *file)
++static void bcm2835_codec_stop_events(struct bcm2835_codec_ctx *ctx)
+ {
+-	struct bcm2835_codec_dev *dev = video_drvdata(file);
+-	struct bcm2835_codec_ctx *ctx = file2ctx(file);
+-
+-	v4l2_dbg(1, debug, &dev->v4l2_dev, "%s: Releasing instance %p\n",
+-		 __func__, ctx);
+-
+-	/* A queued format-change event must not use a released vb2 queue. */
+ 	mutex_lock(&ctx->event_lock);
+ 	ctx->closing = true;
+ 	mutex_unlock(&ctx->event_lock);
++}
+ 
++static int bcm2835_codec_release(struct file *file)
++{
++	struct bcm2835_codec_dev *dev = video_drvdata(file);
++	struct bcm2835_codec_ctx *ctx = file2ctx(file);
++
++	down_read(&dev->io_gate);
+ 	mutex_lock(&dev->dev_mutex);
++	list_del(&ctx->list);
++	bcm2835_codec_stop_events(ctx);
+ 	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
+-
+ 	if (ctx->component)
+ 		vchiq_mmal_component_finalise(dev->instance, ctx->component);
+-
+ 	mutex_unlock(&dev->dev_mutex);
++	up_read(&dev->io_gate);
++
+ 	v4l2_fh_del(&ctx->fh, file);
+ 	v4l2_fh_exit(&ctx->fh);
+ 	v4l2_ctrl_handler_free(&ctx->hdl);
+ 	kfree(ctx);
+-
+ 	atomic_dec(&dev->num_inst);
+-
+ 	return 0;
+ }
+ 
++static int bcm2835_codec_open_file(struct file *file)
++{
++	struct bcm2835_codec_dev *dev = video_drvdata(file);
++	int ret;
++
++	down_read(&dev->io_gate);
++	ret = bcm2835_codec_open(file);
++	up_read(&dev->io_gate);
++	return ret;
++}
++
++static __poll_t bcm2835_codec_poll_file(struct file *file, poll_table *wait)
++{
++	struct bcm2835_codec_dev *dev = video_drvdata(file);
++	__poll_t ret = EPOLLERR | EPOLLHUP;
++
++	down_read(&dev->io_gate);
++	if (READ_ONCE(dev->driver->ready))
++		ret = v4l2_m2m_fop_poll(file, wait);
++	up_read(&dev->io_gate);
++	return ret;
++}
++
++static long bcm2835_codec_ioctl_file(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	struct bcm2835_codec_dev *dev = video_drvdata(file);
++	long ret = -ENODEV;
++
++	down_read(&dev->io_gate);
++	if (READ_ONCE(dev->driver->ready))
++		ret = video_ioctl2(file, cmd, arg);
++	up_read(&dev->io_gate);
++	return ret;
++}
++
++static int bcm2835_codec_mmap_file(struct file *file, struct vm_area_struct *vma)
++{
++	struct bcm2835_codec_dev *dev = video_drvdata(file);
++	int ret = -ENODEV;
++
++	down_read(&dev->io_gate);
++	if (READ_ONCE(dev->driver->ready))
++		ret = v4l2_m2m_fop_mmap(file, vma);
++	up_read(&dev->io_gate);
++	return ret;
++}
++
+ static const struct v4l2_file_operations bcm2835_codec_fops = {
+ 	.owner		= THIS_MODULE,
+-	.open		= bcm2835_codec_open,
++	.open		= bcm2835_codec_open_file,
+ 	.release	= bcm2835_codec_release,
+-	.poll		= v4l2_m2m_fop_poll,
+-	.unlocked_ioctl	= video_ioctl2,
+-	.mmap		= v4l2_m2m_fop_mmap,
++	.poll		= bcm2835_codec_poll_file,
++	.unlocked_ioctl	= bcm2835_codec_ioctl_file,
++	.mmap		= bcm2835_codec_mmap_file,
+ };
+ 
+ static const struct video_device bcm2835_codec_videodev = {
+@@ -3667,9 +3796,7 @@
+ 	/* Assume at this stage that all encodings will be supported in V4L2.
+ 	 * Any that aren't supported will waste a very small amount of memory.
+ 	 */
+-	list = devm_kzalloc(&dev->device->dev,
+-			    sizeof(struct bcm2835_codec_fmt) * num_encodings,
+-			    GFP_KERNEL);
++	list = kcalloc(num_encodings, sizeof(*list), GFP_KERNEL);
+ 	if (!list) {
+ 		ret = -ENOMEM;
+ 		goto destroy_component;
+@@ -3708,9 +3835,7 @@
+ 		num_encodings = param_size / sizeof(u32);
+ 	}
+ 	/* Assume at this stage that all encodings will be supported in V4L2. */
+-	list = devm_kzalloc(&dev->device->dev,
+-			    sizeof(struct bcm2835_codec_fmt) * num_encodings,
+-			    GFP_KERNEL);
++	list = kcalloc(num_encodings, sizeof(*list), GFP_KERNEL);
+ 	if (!list) {
+ 		ret = -ENOMEM;
+ 		goto destroy_component;
+@@ -3735,266 +3860,169 @@
+ 	return ret;
+ }
+ 
+-static int bcm2835_codec_create(struct bcm2835_codec_driver *drv,
+-				struct bcm2835_codec_dev **new_dev,
+-				enum bcm2835_codec_role role)
++static void bcm2835_codec_free(struct bcm2835_codec_driver *drv)
+ {
+-	struct vchiq_device *device = drv->device;
++	struct bcm2835_codec_dev *dev = &drv->decode;
++
++	if (dev->m2m_dev)
++		v4l2_m2m_release(dev->m2m_dev);
++	kfree(dev->supported_fmts[0].list);
++	kfree(dev->supported_fmts[1].list);
++	media_device_cleanup(&drv->mdev);
++	put_device(drv->device);
++	kfree(drv);
++}
++
++static void bcm2835_codec_v4l2_release(struct v4l2_device *v4l2_dev)
++{
++	struct bcm2835_codec_dev *dev = container_of(v4l2_dev, struct bcm2835_codec_dev, v4l2_dev);
++
++	bcm2835_codec_free(dev->driver);
++}
++
++int rb_codec_probe(struct device *device)
++{
++	struct bcm2835_codec_driver *drv;
+ 	struct bcm2835_codec_dev *dev;
+ 	struct video_device *vfd;
+-	int function;
+-	int video_nr;
+ 	int ret;
+ 
+-	dev = devm_kzalloc(&device->dev, sizeof(*dev), GFP_KERNEL);
+-	if (!dev)
++	drv = kzalloc_obj(*drv);
++	if (!drv)
+ 		return -ENOMEM;
++	drv->device = get_device(device);
++	drv->mdev.dev = device;
++	strscpy(drv->mdev.model, MEM2MEM_NAME, sizeof(drv->mdev.model));
++	strscpy(drv->mdev.bus_info, "vchiq:" MEM2MEM_NAME, sizeof(drv->mdev.bus_info));
++	media_device_init(&drv->mdev);
+ 
++	dev = &drv->decode;
+ 	dev->device = device;
+ 	dev->driver = drv;
+-	dev->role = role;
++	dev->role = DECODE;
++	dev->max_w = MAX_W_CODEC;
++	dev->max_h = MAX_H_CODEC;
++	mutex_init(&dev->dev_mutex);
++	init_rwsem(&dev->io_gate);
++	INIT_LIST_HEAD(&dev->contexts);
+ 
+-	ret = vchiq_mmal_init(&device->dev, &dev->instance);
++	ret = vchiq_mmal_init(device, &dev->instance);
+ 	if (ret)
+-		return ret;
+-
++		goto err_free;
+ 	ret = bcm2835_codec_get_supported_fmts(dev);
+ 	if (ret)
+-		goto vchiq_finalise;
++		goto err_mmal;
+ 
+-	atomic_set(&dev->num_inst, 0);
+-	mutex_init(&dev->dev_mutex);
+-
+-	/* Initialise the video device */
+ 	dev->vfd = bcm2835_codec_videodev;
+-
+ 	vfd = &dev->vfd;
+ 	vfd->lock = &dev->dev_mutex;
+ 	vfd->v4l2_dev = &dev->v4l2_dev;
+ 	vfd->device_caps = V4L2_CAP_VIDEO_M2M_MPLANE | V4L2_CAP_STREAMING;
+-	vfd->v4l2_dev->mdev = &drv->mdev;
++	dev->v4l2_dev.mdev = &drv->mdev;
++	dev->v4l2_dev.release = bcm2835_codec_v4l2_release;
+ 
+-	ret = v4l2_device_register(&device->dev, &dev->v4l2_dev);
+-	if (ret)
+-		goto vchiq_finalise;
+-
+-	dev->max_w = MAX_W_CODEC;
+-	dev->max_h = MAX_H_CODEC;
+-
+-	switch (role) {
+-	case DECODE:
+-		v4l2_disable_ioctl(vfd, VIDIOC_ENCODER_CMD);
+-		v4l2_disable_ioctl(vfd, VIDIOC_TRY_ENCODER_CMD);
+-		v4l2_disable_ioctl(vfd, VIDIOC_S_PARM);
+-		v4l2_disable_ioctl(vfd, VIDIOC_G_PARM);
+-		function = MEDIA_ENT_F_PROC_VIDEO_DECODER;
+-		video_nr = decode_video_nr;
+-		break;
+-	case ENCODE:
+-		v4l2_disable_ioctl(vfd, VIDIOC_DECODER_CMD);
+-		v4l2_disable_ioctl(vfd, VIDIOC_TRY_DECODER_CMD);
+-		function = MEDIA_ENT_F_PROC_VIDEO_ENCODER;
+-		video_nr = encode_video_nr;
+-		break;
+-	case ISP:
+-		v4l2_disable_ioctl(vfd, VIDIOC_DECODER_CMD);
+-		v4l2_disable_ioctl(vfd, VIDIOC_TRY_DECODER_CMD);
+-		v4l2_disable_ioctl(vfd, VIDIOC_S_PARM);
+-		v4l2_disable_ioctl(vfd, VIDIOC_G_PARM);
+-		function = MEDIA_ENT_F_PROC_VIDEO_SCALER;
+-		video_nr = isp_video_nr;
+-		dev->max_w = MAX_W_ISP;
+-		dev->max_h = MAX_H_ISP;
+-		break;
+-	case DEINTERLACE:
+-		v4l2_disable_ioctl(vfd, VIDIOC_DECODER_CMD);
+-		v4l2_disable_ioctl(vfd, VIDIOC_TRY_DECODER_CMD);
+-		v4l2_disable_ioctl(vfd, VIDIOC_S_PARM);
+-		v4l2_disable_ioctl(vfd, VIDIOC_G_PARM);
+-		function = MEDIA_ENT_F_PROC_VIDEO_PIXEL_FORMATTER;
+-		video_nr = deinterlace_video_nr;
+-		break;
+-	case ENCODE_IMAGE:
+-		v4l2_disable_ioctl(vfd, VIDIOC_DECODER_CMD);
+-		v4l2_disable_ioctl(vfd, VIDIOC_TRY_DECODER_CMD);
+-		function = MEDIA_ENT_F_PROC_VIDEO_ENCODER;
+-		video_nr = encode_image_nr;
+-		break;
+-	default:
+-		ret = -EINVAL;
+-		goto unreg_dev;
+-	}
+-
+ 	dev->m2m_dev = v4l2_m2m_init(&m2m_ops);
+ 	if (IS_ERR(dev->m2m_dev)) {
+ 		ret = PTR_ERR(dev->m2m_dev);
+-		goto unreg_dev;
++		dev->m2m_dev = NULL;
++		goto err_mmal;
+ 	}
++	ret = v4l2_device_register(device, &dev->v4l2_dev);
++	if (ret)
++		goto err_mmal;
+ 
++	v4l2_disable_ioctl(vfd, VIDIOC_ENCODER_CMD);
++	v4l2_disable_ioctl(vfd, VIDIOC_TRY_ENCODER_CMD);
++	v4l2_disable_ioctl(vfd, VIDIOC_S_PARM);
++	v4l2_disable_ioctl(vfd, VIDIOC_G_PARM);
+ 	video_set_drvdata(vfd, dev);
+-	snprintf(vfd->name, sizeof(vfd->name), "%s-%s",
+-		 bcm2835_codec_videodev.name, roles[role]);
+-	ret = video_register_device(vfd, VFL_TYPE_VIDEO, video_nr);
++	strscpy(vfd->name, MEM2MEM_NAME "-decode", sizeof(vfd->name));
++	ret = video_register_device(vfd, VFL_TYPE_VIDEO, decode_video_nr);
+ 	if (ret)
+-		goto err_m2m;
+-
+-	ret = v4l2_m2m_register_media_controller(dev->m2m_dev, vfd, function);
++		goto err_v4l2;
++	ret = v4l2_m2m_register_media_controller(dev->m2m_dev, vfd, MEDIA_ENT_F_PROC_VIDEO_DECODER);
+ 	if (ret)
+ 		goto err_video;
++	ret = media_device_register(&drv->mdev);
++	if (ret)
++		goto err_mc;
+ 
+-	*new_dev = dev;
+-	v4l2_info(&dev->v4l2_dev, "Loaded V4L2 %s as /dev/video%d\n",
+-		  roles[role], vfd->num);
++	dev_set_drvdata(device, drv);
++	smp_store_release(&drv->ready, true);
++	v4l2_info(&dev->v4l2_dev, "Loaded decoder as /dev/video%d\n", vfd->num);
+ 	return 0;
+ 
++err_mc:
++	v4l2_m2m_unregister_media_controller(dev->m2m_dev);
+ err_video:
+ 	video_unregister_device(vfd);
+-err_m2m:
+-	v4l2_m2m_release(dev->m2m_dev);
+-unreg_dev:
++err_v4l2:
++	vchiq_mmal_finalise(dev->instance);
+ 	v4l2_device_unregister(&dev->v4l2_dev);
+-vchiq_finalise:
++	v4l2_device_put(&dev->v4l2_dev);
++	return ret;
++err_mmal:
+ 	vchiq_mmal_finalise(dev->instance);
++err_free:
++	bcm2835_codec_free(drv);
+ 	return ret;
+ }
+ 
+-static int bcm2835_codec_destroy(struct bcm2835_codec_dev *dev)
++static void bcm2835_codec_quiesce(struct bcm2835_codec_ctx *ctx)
+ {
+-	if (!dev)
+-		return -ENODEV;
++	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
++	struct vb2_queue *queues[] = { &m2m->out_q_ctx.q, &m2m->cap_q_ctx.q };
++	unsigned int i, j;
+ 
+-	v4l2_info(&dev->v4l2_dev, "Removing " MEM2MEM_NAME ", %s\n",
+-		  roles[dev->role]);
+-	v4l2_m2m_unregister_media_controller(dev->m2m_dev);
+-	v4l2_m2m_release(dev->m2m_dev);
+-	video_unregister_device(&dev->vfd);
+-	v4l2_device_unregister(&dev->v4l2_dev);
+-	vchiq_mmal_finalise(dev->instance);
++	bcm2835_codec_stop_events(ctx);
++	for (i = 0; i < ARRAY_SIZE(queues); i++)
++		v4l2_m2m_streamoff(NULL, m2m, queues[i]->type);
+ 
+-	return 0;
+-}
++	/*
++	 * Keep vb2 queue and waitqueue storage until file release. Stop all use
++	 * of firmware and DMA-BUF imports now, before the supplier can unbind.
++	 */
++	for (i = 0; i < ARRAY_SIZE(queues); i++)
++		for (j = 0; j < queues[i]->max_num_buffers; j++) {
++			struct vb2_buffer *vb = vb2_get_buffer(queues[i], j);
+ 
+-static int bcm2835_codec_probe(struct vchiq_device *device)
+-{
+-	struct bcm2835_codec_driver *drv;
+-	struct media_device *mdev;
+-	int ret;
++			if (vb)
++				bcm2835_codec_buffer_cleanup(vb);
++		}
+ 
+-	if (!vc_sm_cma_is_ready())
+-		return -EPROBE_DEFER;
+-
+-	ret = dma_set_mask_and_coherent(&device->dev, DMA_BIT_MASK(32));
+-	if (ret) {
+-		dev_err(&device->dev, "dma_set_mask_and_coherent failed: %d\n",
+-			ret);
+-		return ret;
++	if (ctx->component) {
++		vchiq_mmal_component_finalise(ctx->dev->instance, ctx->component);
++		ctx->component = NULL;
+ 	}
+-
+-	drv = devm_kzalloc(&device->dev, sizeof(*drv), GFP_KERNEL);
+-	if (!drv)
+-		return -ENOMEM;
+-
+-	drv->device = device;
+-	mdev = &drv->mdev;
+-	mdev->dev = &device->dev;
+-
+-	strscpy(mdev->model, bcm2835_codec_videodev.name, sizeof(mdev->model));
+-	strscpy(mdev->serial, "0000", sizeof(mdev->serial));
+-	snprintf(mdev->bus_info, sizeof(mdev->bus_info), "vchiq:%s",
+-		 MEM2MEM_NAME);
+-
+-	/* This should return the vgencmd version information or such .. */
+-	mdev->hw_revision = 1;
+-	media_device_init(mdev);
+-
+-	ret = bcm2835_codec_create(drv, &drv->decode, DECODE);
+-	if (ret)
+-		goto out;
+-
+-	ret = bcm2835_codec_create(drv, &drv->encode, ENCODE);
+-	if (ret)
+-		dev_warn(&device->dev, "Video encoder unavailable: %d\n", ret);
+-
+-	ret = bcm2835_codec_create(drv, &drv->isp, ISP);
+-	if (ret)
+-		dev_warn(&device->dev, "ISP unavailable: %d\n", ret);
+-
+-	ret = bcm2835_codec_create(drv, &drv->deinterlace, DEINTERLACE);
+-	if (ret)
+-		dev_warn(&device->dev, "Deinterlacer unavailable: %d\n", ret);
+-
+-	ret = bcm2835_codec_create(drv, &drv->encode_image, ENCODE_IMAGE);
+-	if (ret)
+-		dev_warn(&device->dev, "Image encoder unavailable: %d\n", ret);
+-
+-	/* Register the media device node */
+-	ret = media_device_register(mdev);
+-	if (ret)
+-		goto out;
+-
+-	vchiq_set_drvdata(device, drv);
+-	smp_store_release(&drv->ready, true);
+-	return 0;
+-
+-out:
+-	if (drv->encode_image) {
+-		bcm2835_codec_destroy(drv->encode_image);
+-		drv->encode_image = NULL;
+-	}
+-	if (drv->deinterlace) {
+-		bcm2835_codec_destroy(drv->deinterlace);
+-		drv->deinterlace = NULL;
+-	}
+-	if (drv->isp) {
+-		bcm2835_codec_destroy(drv->isp);
+-		drv->isp = NULL;
+-	}
+-	if (drv->encode) {
+-		bcm2835_codec_destroy(drv->encode);
+-		drv->encode = NULL;
+-	}
+-	if (drv->decode) {
+-		bcm2835_codec_destroy(drv->decode);
+-		drv->decode = NULL;
+-	}
+-	media_device_cleanup(mdev);
+-	return ret;
+ }
+ 
+-static void bcm2835_codec_remove(struct vchiq_device *device)
++void rb_codec_remove(struct device *device)
+ {
+-	struct bcm2835_codec_driver *drv = vchiq_get_drvdata(device);
++	struct bcm2835_codec_driver *drv = dev_get_drvdata(device);
++	struct bcm2835_codec_dev *dev = &drv->decode;
++	struct bcm2835_codec_ctx *ctx;
+ 
+ 	WRITE_ONCE(drv->ready, false);
+-	media_device_unregister(&drv->mdev);
++	mutex_lock(&dev->dev_mutex);
++	list_for_each_entry(ctx, &dev->contexts, list) {
++		vb2_queue_error(&ctx->fh.m2m_ctx->out_q_ctx.q);
++		vb2_queue_error(&ctx->fh.m2m_ctx->cap_q_ctx.q);
++	}
++	mutex_unlock(&dev->dev_mutex);
+ 
+-	bcm2835_codec_destroy(drv->encode_image);
++	/* A blocked DQBUF wakes on queue_error before we exclude file ops. */
++	down_write(&dev->io_gate);
++	mutex_lock(&dev->dev_mutex);
++	list_for_each_entry(ctx, &dev->contexts, list)
++		bcm2835_codec_quiesce(ctx);
++	mutex_unlock(&dev->dev_mutex);
++	vchiq_mmal_finalise(dev->instance);
++	up_write(&dev->io_gate);
+ 
+-	bcm2835_codec_destroy(drv->deinterlace);
+-
+-	bcm2835_codec_destroy(drv->isp);
+-
+-	bcm2835_codec_destroy(drv->encode);
+-
+-	bcm2835_codec_destroy(drv->decode);
+-
+-	media_device_cleanup(&drv->mdev);
++	v4l2_m2m_unregister_media_controller(dev->m2m_dev);
++	media_device_unregister(&drv->mdev);
++	video_unregister_device(&dev->vfd);
++	v4l2_device_unregister(&dev->v4l2_dev);
++	dev_set_drvdata(device, NULL);
++	v4l2_device_put(&dev->v4l2_dev);
+ }
+-
+-static struct vchiq_driver bcm2835_v4l2_codec_driver = {
+-	.probe = bcm2835_codec_probe,
+-	.remove = bcm2835_codec_remove,
+-	.driver = {
+-		   .name = "bcm2835-codec",
+-		   .owner = THIS_MODULE,
+-		   .suppress_bind_attrs = true,
+-		   },
+-};
+-
+-module_vchiq_driver(bcm2835_v4l2_codec_driver);
+-
+-MODULE_DESCRIPTION("BCM2835 codec V4L2 driver");
+-MODULE_AUTHOR("Dave Stevenson, <dave.stevenson@raspberrypi.com>");
+-MODULE_LICENSE("GPL");
+-MODULE_VERSION("0.0.1");
+-MODULE_ALIAS("vchiq:bcm2835-codec");

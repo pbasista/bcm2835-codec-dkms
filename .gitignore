@@ -11,6 +11,8 @@
 # Normal rules (sorted alphabetically)
 #
 .*
+!/.github/
+!/external/bcm2835-codec/.gitignore
 *.a
 *.asn1.[ch]
 *.bin
@@ -128,6 +130,8 @@ patches-*
 
 # quilt's files
 patches
+!/external/bcm2835-codec/patches/
+!/external/bcm2835-codec/patches/*.patch
 series
 
 # ctags files
